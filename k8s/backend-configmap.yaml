@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: leakdetect-backend-config
+  namespace: eov-leakdetect-app
+  labels:
+    app: leakdetect-backend
+data:
+  PROJECT_NAME: "EOV LeakDetect Backend API"
+  APP_VERSION: "0.1.0"
+  API_V1_STR: "/v1/leakdetect"
+  ENVIRONMENT: "production"
+
+  # TODO: xác nhận host và tên DB với đội triển khai.
+  DB_HOST: "postgres-cluster-rw.postgres-ha.svc.cluster.local"
+  DB_PORT: "5432"
+  DB_NAME: "leakdetect"
+  DB_SCHEMA: "app"
+
+  # Tổng kết nối = số pod × UVICORN_WORKERS × DB_POOL_SIZE, phải nhỏ hơn max_connections của Postgres.
+  # Ví dụ 1 × 2 × 5 = 10.
+  DB_POOL_SIZE: "5"
+  UVICORN_WORKERS: "2"
+
+  # Đăng nhập: cookie phiên chỉ gửi qua HTTPS
+  COOKIE_SECURE: "true"

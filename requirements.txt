@@ -1,0 +1,14 @@
+# EOV LeakDetect Backend. Không cài thư viện phân tích: phân tích là việc của dịch vụ AI.
+
+# --- Web / API ---
+fastapi
+uvicorn[standard]
+pydantic-settings>=2.0.0
+python-dotenv
+python-multipart  # tải ảnh hiện trường
+pyjwt>=2.8
+httpx  # gọi eKMap, dịch vụ AI
+
+# --- Database ---
+psycopg[binary,pool]>=3.2
+bcrypt>=4.0.0

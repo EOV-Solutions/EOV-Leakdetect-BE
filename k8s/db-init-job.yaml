@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: leakdetect-db-init
+  namespace: eov-leakdetect-app
+  labels:
+    app: leakdetect-backend
+    component: db-init
+spec:
+  ttlSecondsAfterFinished: 300
+  # Không thử lại: lỗi thì đọc log, sửa, xoá schema `app` rồi chạy lại.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: leakdetect-backend
+        component: db-init
+    spec:
+      nodeSelector:
+        dedicated: eovapp2025
+      imagePullSecrets:
+        - name: eovdc-registry-secret
+      restartPolicy: Never
+      containers:
+        - name: db-init
+          image: 10.0.10.10:8063/leak-detect/leakdetect-be:latest
+          imagePullPolicy: Always
+          # Chạy MỘT lần trên DB trắng: tạo schema `app` từ sql/schema.sql trong image,
+          # trong một giao dịch. Tệp có CREATE EXTENSION postgis, btree_gist: nếu tài khoản
+          # app không đủ quyền thì nhờ quản trị DB tạo sẵn hai extension này.
+          command: ["python", "-c"]
+          args:
+            - |
+              import os
+              import psycopg
+
+              conn = psycopg.connect(
+                  host=os.environ["DB_HOST"], port=os.environ["DB_PORT"],
+                  dbname=os.environ["DB_NAME"], user=os.environ["DB_USER"],
+                  password=os.environ["DB_PASSWORD"],
+              )
+              with conn:
+                  if conn.execute("SELECT to_regnamespace('app') IS NOT NULL").fetchone()[0]:
+                      raise SystemExit("Schema app đã có, dừng, không chạy đè.")
+                  conn.execute(open("/app/sql/schema.sql", encoding="utf-8").read())
+              print("Đã tạo schema app.")
+          envFrom:
+            - configMapRef:
+                name: leakdetect-backend-config
+            - secretRef:
+                name: leakdetect-backend-secret
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
