@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta
 
 from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
-from tests.factories import VN, add_points, ai_run, insert_alert, t
+from tests.factories import VN, add_points, ai_run, ev, insert_alert, t
 
 API = "/v1/leakdetect"
 
@@ -97,12 +97,15 @@ def test_meters_list_shape_links_and_last_values(db, op_client):
     assert m["name"] == "Thôn Thọ Đa - Bắc" and m["monitored"] is True
     assert m["sending"] == "ok" and m["last_q"] == 8.0 and m["last_p"] == 19.5
     assert datetime.fromisoformat(m["last_reading_at"]) == now - timedelta(minutes=5)
+    assert datetime.fromisoformat(m["first_reading_at"]) == now - timedelta(minutes=20)
+    assert datetime.fromisoformat(m["last_q_at"]) == now - timedelta(minutes=5)
+    assert m["last_q_rev"] is None
     assert m["has_recent_anomaly"] is False
     links = {(lk["dma_name"], lk["sign"]) for lk in m["links"]}
     assert links == {("DMA 44.2", 1), ("DMA 44.1 + 44.3 + 44.4", -1)}
     assert all(lk["valid_from"] == "2026-10-01T00:00:00+07:00" and lk["valid_to"] is None for lk in m["links"])
     other = next(x for x in rows if x["meter_code"] == "81087")
-    assert other["sending"] == "no_data" and other["last_q"] is None and other["last_reading_at"] is None
+    assert other["sending"] == "no_data" and other["last_q"] is None and other["last_q_at"] is None and other["last_reading_at"] is None
 
 
 def test_meters_filter_by_dma_and_detail(op_client):
@@ -135,8 +138,57 @@ def test_readings_15m_frames(db, op_client):
 def test_readings_range_checked(op_client):
     q = {"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-15T00:00:00+07:00"}
     assert _get(op_client, "/meters/70101/readings", **q).status_code == 422
-    q = {"from": "2026-01-01T00:00:00+07:00", "to": "2026-12-15T00:00:00+07:00"}
-    assert _get(op_client, "/meters/70101/readings", **q).status_code == 422
+    q = {"from": "1990-01-01T00:00:00+07:00", "to": "2026-12-15T00:00:00+07:00"}  # dài bao nhiêu cũng được
+    assert _get(op_client, "/meters/70101/readings", **q).status_code == 200
+
+
+def test_readings_step_hour_and_day(db, op_client):
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 22:01"), 50.0), (t("2026-12-16 22:46"), 70.0),
+                                         (t("2026-12-16 23:10"), 90.0), (t("2026-12-17 00:05"), 10.0)])
+    q = {"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-18T00:00:00+07:00"}
+    h = _get(op_client, "/meters/70101/readings", step="1h", **q).json()
+    assert [(x["ts"], x["q"]) for x in h] == [("2026-12-16T22:00:00+07:00", 60.0), ("2026-12-16T23:00:00+07:00", 90.0),
+                                              ("2026-12-17T00:00:00+07:00", 10.0)]
+    d = _get(op_client, "/meters/70101/readings", step="1d", **q).json()
+    assert [(x["ts"], x["q"]) for x in d] == [("2026-12-16T00:00:00+07:00", 70.0), ("2026-12-17T00:00:00+07:00", 10.0)]
+
+
+def test_readings_raw_paged_newest_first(db, op_client):
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 22:01"), 1.0), (t("2026-12-16 22:16"), 2.0),
+                                         (t("2026-12-16 22:31"), 3.0)])
+    add_points(db, "70101", "flow_rev", [(t("2026-12-16 22:31"), 0.5)])
+    q = {"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-17T00:00:00+07:00"}
+    r = _get(op_client, "/meters/70101/readings/raw", limit=2, **q).json()
+    assert r["total"] == 3
+    assert [x["flow_fwd"] for x in r["rows"]] == [3.0, 2.0] and r["rows"][0]["flow_rev"] == 0.5
+    r = _get(op_client, "/meters/70101/readings/raw", limit=2, offset=2, **q).json()
+    assert [x["flow_fwd"] for x in r["rows"]] == [1.0]
+
+
+def test_readings_stats(db, op_client):
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 22:01"), 10.0), (t("2026-12-16 22:16"), 30.0)])
+    add_points(db, "70101", "pressure", [(t("2026-12-16 22:01"), 19.0), (t("2026-12-16 22:16"), 21.0)])
+    q = {"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-17T00:00:00+07:00"}
+    r = _get(op_client, "/meters/70101/readings/stats", **q).json()
+    assert (r["q_avg"], r["q_min"], r["q_max"]) == (20.0, 10.0, 30.0)
+    assert (r["p_avg"], r["p_min"], r["p_max"]) == (20.0, 19.0, 21.0)
+    assert r["volume_m3"] == 10.0 and r["n"] == 2 and r["q_rev_max"] is None
+
+
+def test_readings_export_xlsx(db, op_client):
+    import io
+    import zipfile
+
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 22:01"), 12.5)])
+    add_points(db, "70101", "pressure", [(t("2026-12-16 22:01"), 19.0)])
+    q = {"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-17T00:00:00+07:00"}
+    r = _get(op_client, "/meters/70101/readings/export", **q)
+    assert r.status_code == 200 and "attachment" in r.headers["content-disposition"]
+    assert r.headers["content-disposition"].endswith('70101_20261216-20261217.xlsx"')
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    sheet = z.read("xl/worksheets/sheet1.xml").decode()
+    assert "Lưu lượng thuận (m³/h)" in sheet and "<v>12.5</v>" in sheet and "<v>19.0</v>" in sheet
+    assert z.testzip() is None
 
 
 # ---------------------------------------------------------------- /series
@@ -158,6 +210,15 @@ def test_series_meter_15m_from_readings(db, op_client):
     assert p0["normal"] is None and p0["lower"] is None and p0["upper"] is None and p0["ref_normal"] is None
     assert p0["is_anomaly"] is False and p0["event_code"] is None and p0["enough_data"] is True
     assert s["fixed_lower"] is None and s["op_log_spans"] == []
+
+
+def test_series_step_hour(db, op_client):
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 01:00"), 10.0), (t("2026-12-16 01:30"), 30.0),
+                                         (t("2026-12-16 02:15"), 5.0)])
+    s = _series(op_client, meter_code="70101", grain="15m", step="1h",
+                **{"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-16T03:00:00+07:00"}).json()
+    assert [(p["ts"], p["value"]) for p in s["points"]] == [
+        ("2026-12-16T01:00:00+07:00", 20.0), ("2026-12-16T02:00:00+07:00", 5.0)]
 
 
 def test_series_meter_pressure(db, op_client):
@@ -215,6 +276,49 @@ def test_series_uses_ai_when_present(db, op_client):
                 **{"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-16T02:00:00+07:00"}).json()
     assert s["source"] == "ai" and s["fixed_upper"] == 80.0
     assert [(p["value"], p["normal"], p["is_anomaly"]) for p in s["points"]] == [(50.0, 40.0, True)]
+
+
+def test_series_single_meter_dma_reads_meter_ai_series(db, op_client):
+    # 34-DMA1 chỉ có 81087: AI lưu theo meter_code, không theo dma_id. Ngưỡng theo từng điểm; dải dưới âm cắt về 0.
+    run = ai_run(db)
+    db.execute("""INSERT INTO ai.series (company_id, meter_code, quantity, grain, ts, value, normal, lower, upper,
+                                         fixed_lower, fixed_upper, is_anomaly, run_id)
+                  VALUES (%s, '81087', 'flow', '15m', %s, 5.16, 6.44, -1, 7.67, -2, 10.04, true, %s)""",
+               (COMPANY_ID, t("2026-12-07 12:00"), run["run_id"]))
+    s = _series(op_client, dma_id=str(DMA_34), grain="15m",
+                **{"from": "2026-12-07T00:00:00+07:00", "to": "2026-12-08T00:00:00+07:00"}).json()
+    assert s["source"] == "ai"
+    p = s["points"][0]
+    assert (p["value"], p["normal"], p["lower"], p["upper"]) == (5.16, 6.44, 0.0, 7.67)
+    assert (p["fixed_lower"], p["fixed_upper"], p["is_anomaly"]) == (0.0, 10.04, True)
+
+
+def test_series_events_carry_ai_kind_and_note(db, op_client):
+    # Đoạn tô trên biểu đồ phải theo loại AI trả: nghi rò rỉ khác bất thường đã rõ nguyên nhân; sự kiện đã rút lại thì bỏ.
+    run = ai_run(db, [
+        ev("E-1", kind="EXPLAINED", status="ENDED", note="Sự cố nguồn cấp, không phải rò"),
+        ev("E-2", retracted_at=t("2026-12-16 02:00")),
+    ])
+    for ts, code in (("2026-12-16 01:00", "E-1"), ("2026-12-16 01:15", "E-2"), ("2026-12-16 01:30", None)):
+        db.execute("""INSERT INTO ai.series (company_id, meter_code, quantity, grain, ts, value, event_code, run_id)
+                      VALUES (%s, '70101', 'flow', '15m', %s, 10, %s, %s)""",
+                   (COMPANY_ID, t(ts), code, run["run_id"]))
+    s = _series(op_client, meter_code="70101", grain="15m",
+                **{"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-16T02:00:00+07:00"}).json()
+    assert [(e["event_code"], e["kind"], e["status"], e["note"]) for e in s["events"]] == [
+        ("E-1", "EXPLAINED", "ENDED", "Sự cố nguồn cấp, không phải rò")]
+
+
+def test_series_rebin_prefers_leak_event(db, op_client):
+    # Một khung gộp có cả sự kiện đã giải thích và nghi rò rỉ: đoạn nghi rò rỉ phải còn để tô.
+    run = ai_run(db, [ev("E-1", kind="EXPLAINED", status="ENDED"), ev("E-2")])
+    for ts, code in (("2026-12-16 01:00", "E-1"), ("2026-12-16 01:15", "E-2"), ("2026-12-16 01:30", "E-1")):
+        db.execute("""INSERT INTO ai.series (company_id, meter_code, quantity, grain, ts, value, event_code, run_id)
+                      VALUES (%s, '70101', 'flow', '15m', %s, 10, %s, %s)""",
+                   (COMPANY_ID, t(ts), code, run["run_id"]))
+    s = _series(op_client, meter_code="70101", grain="15m", step="1h",
+                **{"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-16T02:00:00+07:00"}).json()
+    assert [p["event_code"] for p in s["points"]] == ["E-2"]
 
 
 def test_series_op_log_spans(db, op_client, operator):

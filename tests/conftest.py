@@ -16,6 +16,10 @@ os.environ["DB_NAME"] = os.environ.get("TEST_DB_NAME", "leakdetect_be_test")
 os.environ["SECRET_KEY"] = "test-secret-key-0123456789abcdef0123456789"
 os.environ["AI_CALLBACK_KEY"] = "test-ai-callback-key"
 os.environ["AI_SERVICE_URL"] = ""
+os.environ["AI_SYNC_ENABLED"] = "true"
+os.environ["MINIO_ENDPOINT"] = ""  # test không ghi vào kho ảnh thật
+os.environ["MINIO_BUCKET"] = "report"
+os.environ["MINIO_SECURE"] = "true"
 os.environ["EKMAP_KEY_HANOI"] = "test-ekmap-key"
 
 import psycopg  # noqa: E402

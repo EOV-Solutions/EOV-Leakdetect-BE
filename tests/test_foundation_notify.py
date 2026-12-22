@@ -17,7 +17,7 @@ from tests import factories
 
 def test_notify_recipients(db, company_id, operator, operator2, field_user, field_user2, team):
     with transaction() as conn:
-        got = notify(conn, company_id=company_id, kind="leak_event_n", text="Nghi rò lần 2: DMA 44.1",
+        got = notify(conn, company_id=company_id, kind="leak_event_n", text="Nghi rò rỉ lần 2: DMA 44.1",
                      operators=True, team_id=team["team_id"], exclude_user_id=operator["user_id"])
     assert set(got) == {operator2["user_id"], field_user["user_id"]}
     n = db.execute("SELECT * FROM app.notifications WHERE user_id = %s", (field_user["user_id"],)).fetchone()
@@ -83,11 +83,11 @@ def test_history_roundtrip(company_id, operator):
         add_history(conn, company_id=company_id, entity_type="alert", entity_id="a1", action="assigned",
                     text="Giao Đội dò rò 1, hạn 20/12", actor_user_id=operator["user_id"])
         add_history(conn, company_id=company_id, entity_type="alert", entity_id="a1", action="event_attached",
-                    text="Nghi rò lần 2")
+                    text="Nghi rò rỉ lần 2")
         rows = list_history(conn, company_id, "alert", "a1")
     assert [(r["text"], r["system"], r["by"]) for r in rows] == [
         ("Giao Đội dò rò 1, hạn 20/12", False, "Nguyễn Văn An"),
-        ("Nghi rò lần 2", True, None),
+        ("Nghi rò rỉ lần 2", True, None),
     ]
 
 
@@ -96,5 +96,5 @@ def test_notification_text():
 
     from app.services.notify import notification_text
 
-    assert notification_text("leak_event_n", "C-0007", "DMA 44.1", n=2) == "Nghi rò lần 2: C-0007 · DMA 44.1"
+    assert notification_text("leak_event_n", "C-0007", "DMA 44.1", n=2) == "Nghi rò rỉ lần 2: C-0007 · DMA 44.1"
     assert notification_text("assigned", "C-0007", "DMA 44.1", due=date(2026, 12, 20)) == "Được giao: C-0007 · DMA 44.1, hạn 20/12"

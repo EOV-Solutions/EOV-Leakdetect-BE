@@ -84,7 +84,7 @@ def make_company(db, code: str = "other") -> dict:
 
 
 def ev(event_code: str, version: int = 1, **kw) -> dict:
-    """Một phiên bản sự kiện (ai.event_version) với giá trị mặc định hợp lệ: nghi rò mới ở vùng gộp DMA 44.1 + 44.3 + 44.4."""
+    """Một phiên bản sự kiện (ai.event_version) với giá trị mặc định hợp lệ: nghi rò rỉ mới ở vùng gộp DMA 44.1 + 44.3 + 44.4."""
     base = {
         "event_code": event_code,
         "version": version,
@@ -169,7 +169,7 @@ def insert_alert(
     alerted_at: datetime | None = None,
     closed: dict | None = None,
 ) -> dict:
-    """Cảnh báo + sự kiện như bộ gom tạo ra. events: danh sách ev(...) (mặc định 1 lần nghi rò đang diễn ra).
+    """Cảnh báo + sự kiện như bộ gom tạo ra. events: danh sách ev(...) (mặc định 1 lần nghi rò rỉ đang diễn ra).
     closed: {"reason": "REPAIRED", "at": datetime} khi state='closed'."""
     events = events if events is not None else [ev(f"E-T-{uuid4().hex[:8]}")]
     dma = db.execute("SELECT name FROM app.dmas WHERE dma_id = %s", (dma_id,)).fetchone()

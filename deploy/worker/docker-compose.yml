@@ -1,0 +1,20 @@
+# Tiến trình việc nền, chạy 24/7: lấy số đo eKMap mỗi 5 phút; tự chạy lại khi lỗi hoặc khi máy khởi động lại.
+# Dùng .env của BE. Đổi code hoặc .env thì chạy lại: docker compose up -d --build
+name: leakdetect-worker
+
+services:
+  worker:
+    build: ../..
+    image: eov-leakdetect-be:local
+    container_name: leakdetect_worker
+    command: ["python", "-m", "app.worker.main"]
+    env_file: ../../.env
+    environment:
+      TZ: Asia/Ho_Chi_Minh
+    # Việc nền không mở cổng: bỏ kiểm tra HTTP của API trong Dockerfile.
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    stop_grace_period: 40s
+    logging:
+      options: { max-size: "10m", max-file: "5" }

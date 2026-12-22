@@ -16,16 +16,16 @@ from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import Principal, current_principal
 from app.api.routes.meters import require_meter
-from app.api.scope import check_range, visible_dma_ids
+from app.api.scope import VN, open_range, visible_dma_ids
 from app.core.errors import AppError
 from app.db.pool import fetch_all, fetch_one
+from app.services.shared_sql import LINK_CURRENT
 
 router = APIRouter(tags=["series"])
 
 FRAME = "date_bin('15 minutes'::interval, b.measured_at, '2000-01-01 00:00:00+07'::timestamptz)"
 COLUMN = {"flow": "flow_fwd", "pressure": "pressure"}
 UNIT = {"flow": "m³/h", "pressure": "m"}
-MAX_DAYS = {"15m": 62, "night": 400}
 
 _METER_15M = """
 SELECT {frame} AS ts, avg(b.{col}) AS value
@@ -72,6 +72,14 @@ WHERE company_id = %(cid)s AND quantity = %(q)s AND grain = %(g)s AND ts >= %(f)
 ORDER BY ts
 """
 
+# Sự kiện AI có đoạn trong chuỗi: loại, trạng thái, câu ghi chú đọc nguyên từ AI. Sự kiện AI đã rút lại thì bỏ.
+_EVENTS = """
+SELECT event_code, kind, status, started_at_est AS started_at, ended_at, note
+FROM ai.v_event
+WHERE company_id = %(cid)s AND event_code = ANY(%(codes)s) AND retracted_at IS NULL
+ORDER BY started_at_est, event_code
+"""
+
 _SPANS = """
 SELECT o.op_log_id, o.op_type, o.start_at AS "from", o.end_at AS "to"
 FROM app.op_logs o
@@ -83,7 +91,8 @@ ORDER BY o.start_at
 
 def _blank(ts: datetime, value: float | None) -> dict:
     return {"ts": ts, "value": value, "normal": None, "lower": None, "upper": None, "ref_normal": None,
-            "is_anomaly": False, "event_code": None, "enough_data": value is not None}
+            "is_anomaly": False, "event_code": None, "enough_data": value is not None,
+            "fixed_lower": None, "fixed_upper": None}
 
 
 def _from_readings(params: dict, meter_code: str | None, quantity: str, grain: str) -> list[dict]:
@@ -99,6 +108,53 @@ def _from_readings(params: dict, meter_code: str | None, quantity: str, grain: s
     return [_blank(r["ts"], r["value"]) for r in rows]
 
 
+def _rebin(points: list[dict], step: str, leaks: set[str] = frozenset()) -> list[dict]:
+    """Gộp chuỗi 15 phút thành 1 giờ hoặc 1 ngày (giờ VN): trung bình các số; bất thường, nghi rò rỉ nếu có trong khung.
+    Một khung có nhiều sự kiện thì lấy sự kiện nghi rò rỉ (`leaks`)."""
+    out: list[dict] = []
+    for pt in points:
+        t = pt["ts"].astimezone(VN)
+        t = t.replace(minute=0, second=0, microsecond=0) if step == "1h" else t.replace(hour=0, minute=0, second=0,
+                                                                                         microsecond=0)
+        if not out or out[-1]["ts"] != t:
+            out.append({"ts": t, "_n": {}, "is_anomaly": False, "event_code": None, "enough_data": False})
+        b = out[-1]
+        for k in ("value", "normal", "lower", "upper", "ref_normal", "fixed_lower", "fixed_upper"):
+            if pt.get(k) is not None:
+                b["_n"].setdefault(k, []).append(pt[k])
+        b["is_anomaly"] = b["is_anomaly"] or pt["is_anomaly"]
+        if b["event_code"] is None or (pt["event_code"] in leaks and b["event_code"] not in leaks):
+            b["event_code"] = pt["event_code"]
+        b["enough_data"] = b["enough_data"] or pt["enough_data"]
+    for b in out:
+        n = b.pop("_n")
+        for k in ("value", "normal", "lower", "upper", "ref_normal", "fixed_lower", "fixed_upper"):
+            b[k] = sum(n[k]) / len(n[k]) if k in n else None
+    return out
+
+
+def resolve_target(p: Principal, meter_code: str | None, dma_id: UUID | None) -> tuple[str, str | None]:
+    """Kiểm quyền xem đồng hồ hoặc vùng; trả điều kiện tìm trong bảng của AI và meter_code để truyền kèm.
+    AI lưu kết quả của DMA một đồng hồ theo meter_code, từ hai đồng hồ theo dma_id (tài liệu AI 22/12, mục 3.1)."""
+    if (meter_code is None) == (dma_id is None):
+        raise AppError(422, "invalid_input")
+    if meter_code:
+        require_meter(p, meter_code)
+        return "meter_code = %(code)s", meter_code
+    ids = visible_dma_ids(p)
+    ok = fetch_one("SELECT 1 FROM app.dmas WHERE company_id = %s AND dma_id = %s", (p.company_id, dma_id))
+    if not ok or (ids is not None and dma_id not in ids):
+        raise AppError(404, "dma_not_found")
+    one = fetch_all(
+        f"""SELECT l.meter_code FROM app.meters l
+            WHERE l.company_id = %(cid)s AND l.dma_id = %(dma)s AND {LINK_CURRENT}""",
+        {"cid": p.company_id, "dma": dma_id},
+    )
+    if len(one) == 1:
+        return "meter_code = %(code)s", one[0]["meter_code"]
+    return "dma_id = %(dma)s", None
+
+
 @router.get("/series")
 def get_series(
     grain: Literal["15m", "night"],
@@ -107,34 +163,34 @@ def get_series(
     meter_code: str | None = None,
     dma_id: UUID | None = None,
     quantity: Literal["flow", "pressure"] = "flow",
+    step: Literal["15m", "1h", "1d"] = "15m",
     p: Principal = Depends(current_principal),
 ) -> dict:
-    if (meter_code is None) == (dma_id is None):
-        raise AppError(422, "invalid_input")
-    start, end = check_range(start, end, MAX_DAYS[grain])
+    start, end = open_range(start, end)
     if grain == "night":  # đêm D: tính cả ngày đầu nếu khoảng hỏi bắt đầu giữa ngày
         start = start.replace(hour=0, minute=0, second=0, microsecond=0)
     params = {"cid": p.company_id, "code": meter_code, "dma": dma_id, "q": quantity, "g": grain, "f": start, "t": end}
 
+    ai_target, code = resolve_target(p, meter_code, dma_id)
+    params["code"] = code
     if meter_code:
-        require_meter(p, meter_code)
-        ai_target = "meter_code = %(code)s"
         span_target = f"""(%(code)s = ANY(o.meter_codes) OR o.dma_ids && ARRAY(
             SELECT l.dma_id FROM app.meters l WHERE l.company_id = %(cid)s AND l.meter_code = %(code)s
               AND l.valid_from < %(t)s AND (l.valid_to IS NULL OR l.valid_to > %(f)s)))"""
     else:
-        ids = visible_dma_ids(p)
-        ok = fetch_one("SELECT 1 FROM app.dmas WHERE company_id = %s AND dma_id = %s", (p.company_id, dma_id))
-        if not ok or (ids is not None and dma_id not in ids):
-            raise AppError(404, "dma_not_found")
-        ai_target = "dma_id = %(dma)s"
         span_target = "%(dma)s = ANY(o.dma_ids)"
 
     ai_rows = fetch_all(_AI.format(target=ai_target), params)
+    if ai_rows and ai_target.startswith("meter_code"):
+        # Chuỗi một đồng hồ: dải dưới, ngưỡng dưới có thể âm; lưu lượng không âm nên cắt ở 0 khi hiển thị.
+        for r in ai_rows:
+            for k in ("lower", "fixed_lower"):
+                if r[k] is not None and r[k] < 0:
+                    r[k] = 0.0
     if ai_rows:
         source = "ai"
         points = [{k: r[k] for k in ("ts", "value", "normal", "lower", "upper", "ref_normal", "is_anomaly",
-                                     "event_code", "enough_data")} for r in ai_rows]
+                                     "event_code", "enough_data", "fixed_lower", "fixed_upper")} for r in ai_rows]
         fixed_lower = next((r["fixed_lower"] for r in reversed(ai_rows) if r["fixed_lower"] is not None), None)
         fixed_upper = next((r["fixed_upper"] for r in reversed(ai_rows) if r["fixed_upper"] is not None), None)
     else:
@@ -142,6 +198,10 @@ def get_series(
         points = _from_readings(params, meter_code, quantity, grain)
         fixed_lower = fixed_upper = None
 
+    codes = sorted({pt["event_code"] for pt in points if pt["event_code"]})
+    events = fetch_all(_EVENTS, {"cid": params["cid"], "codes": codes}) if codes else []
+    if grain == "15m" and step != "15m":
+        points = _rebin(points, step, {e["event_code"] for e in events if e["kind"] == "LEAK"})
     return {
         "meter_code": meter_code,
         "dma_id": dma_id,
@@ -153,4 +213,5 @@ def get_series(
         "fixed_upper": fixed_upper,
         "points": points,
         "op_log_spans": fetch_all(_SPANS.format(target=span_target), params),
+        "events": events,
     }

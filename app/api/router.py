@@ -17,6 +17,7 @@ from app.api.routes import (
     notifications,
     op_logs,
     overview,
+    periods,
     series,
     system,
     teams,
@@ -34,6 +35,7 @@ api_router.include_router(dmas.router)
 api_router.include_router(map.router)
 api_router.include_router(meters.router)
 api_router.include_router(series.router)
+api_router.include_router(periods.router)
 api_router.include_router(admin_catalog.router)
 # Gói B
 api_router.include_router(notifications.router)

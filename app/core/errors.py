@@ -23,7 +23,7 @@ MESSAGES: dict[str, str] = {
     "alert_updated": "Cảnh báo vừa được cập nhật.",
     "alert_closed": "Cảnh báo đã đóng.",
     "invalid_state": "Cảnh báo đang ở bước không làm được việc này.",
-    "ai_still_open": "AI vẫn thấy nghi rò, cần xác nhận thêm để đóng.",
+    "ai_still_open": "Vẫn còn lần nghi rò rỉ đang diễn ra.",
     "team_not_found": "Không tìm thấy đội.",
     "due_date_past": "Hạn không được trước hôm nay.",
     # kết quả hiện trường
@@ -34,6 +34,8 @@ MESSAGES: dict[str, str] = {
     "photo_type": "Chỉ nhận ảnh JPEG, PNG, WEBP hoặc HEIC.",
     "too_many_photos": "Quá nhiều ảnh.",
     "photo_not_found": "Không tìm thấy ảnh.",
+    "photo_read_failed": "Không tải được ảnh.",
+    "photo_storage_unavailable": "Chưa lưu được ảnh, kết quả chưa được gửi.",
     # nhật ký vận hành
     "op_log_not_found": "Không tìm thấy nhật ký vận hành.",
     "op_log_locked": "Nhật ký trùng cảnh báo đã đóng nên không sửa, không huỷ được.",
@@ -43,8 +45,8 @@ MESSAGES: dict[str, str] = {
     "end_before_start": "Giờ kết thúc phải sau giờ bắt đầu.",
     "dma_required": "Chọn ít nhất một DMA.",
     "dma_not_found": "Không tìm thấy DMA.",
-    "meter_not_found": "Không tìm thấy đồng hồ.",
-    "meter_not_in_dma": "Đồng hồ không thuộc DMA đã chọn.",
+    "meter_not_found": "Không tìm thấy đồng hồ tổng.",
+    "meter_not_in_dma": "Đồng hồ tổng không thuộc DMA đã chọn.",
     "reason_required": "Cần ghi lý do.",
     # quản trị
     "user_not_found": "Không tìm thấy người dùng.",
@@ -55,7 +57,8 @@ MESSAGES: dict[str, str] = {
     "password_too_short": "Mật khẩu cần ít nhất 8 ký tự.",
     "password_too_long": "Mật khẩu quá dài.",
     "cannot_delete_self": "Không xoá được tài khoản đang dùng.",
-    "link_overlap": "Đồng hồ đã thuộc DMA này trong khoảng thời gian đó.",
+    "cannot_change_self": "Không khoá, không đổi vai được tài khoản đang dùng.",
+    "link_overlap": "Đồng hồ tổng đã thuộc DMA này trong khoảng thời gian đó.",
     "link_not_found": "Không tìm thấy liên kết đồng hồ – DMA.",
     "link_closed": "Liên kết đã kết thúc.",
     "dma_name_taken": "Mã DMA đã có.",

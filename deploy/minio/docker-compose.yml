@@ -1,0 +1,52 @@
+# MinIO lưu ảnh hiện trường: bucket "report" / {report_id} / ảnh.
+# Chỉ nghe trên máy này; người dùng xem ảnh qua BE, không vào thẳng MinIO.
+#   cp .env.example .env, điền mật khẩu, rồi: docker compose up -d
+name: leakdetect-minio
+
+services:
+  minio:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    container_name: leakdetect_minio
+    entrypoint: ["minio"]
+    command: ["server", "/data", "--console-address", ":9001"]
+    user: "${MINIO_UID:-1000}:${MINIO_GID:-1000}"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+    ports:
+      - "127.0.0.1:9100:9000" # API, BE gọi
+      - "127.0.0.1:9101:9001" # trang quản lý
+    volumes:
+      - ${MINIO_DATA_DIR:?}:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Chạy một lần: tạo bucket (không công khai) và tài khoản cho BE, chỉ có quyền trên bucket này.
+  init:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+      APP_ACCESS_KEY: ${APP_ACCESS_KEY:?}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?}
+      MC_CONFIG_DIR: /tmp/mc
+    volumes:
+      - ./policy-report.json:/policy-report.json:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mc alias set m http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" >/dev/null
+        mc mb --ignore-existing m/report
+        mc anonymous set none m/report
+        mc admin policy create m leakdetect-report /policy-report.json
+        mc admin user add m "$$APP_ACCESS_KEY" "$$APP_SECRET_KEY" >/dev/null
+        mc admin policy attach m leakdetect-report --user "$$APP_ACCESS_KEY" || true
+        echo "xong"

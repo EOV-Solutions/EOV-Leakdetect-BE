@@ -4,7 +4,7 @@
 - field: chỉ vùng có cảnh báo đang mở giao cho đội mình, và đồng hồ đang gắn với các vùng đó.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -33,8 +33,13 @@ def vn_time(t: datetime) -> datetime:
     return t if t.tzinfo else t.replace(tzinfo=VN)
 
 
-def check_range(start: datetime, end: datetime, max_days: int) -> tuple[datetime, datetime]:
+EARLIEST = datetime(2000, 1, 1, tzinfo=VN)
+
+
+def open_range(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Khoảng tra cứu không giới hạn độ dài; sớm nhất 01/01/2000 (DB có gì trả nấy)."""
     start, end = vn_time(start), vn_time(end)
-    if end <= start or end - start > timedelta(days=max_days):
+    if end <= start:
         raise AppError(422, "invalid_input")
-    return start.astimezone(VN), end.astimezone(VN)
+    return max(start, EARLIEST).astimezone(VN), end.astimezone(VN)
+

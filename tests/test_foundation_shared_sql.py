@@ -45,16 +45,42 @@ def test_dma_insufficient_without_ai_when_a_meter_sends_nothing(db):
     add_points(db, "70101", "flow_fwd", [(now - timedelta(minutes=5), 1.0)])
     d = _dmas(db)
     assert d[DMA_44_GOP]["map_status"] == "insufficient"  # 70201 (ra) không gửi số
-    assert d[DMA_44_GOP]["insufficient_reason"] is None
+    assert d[DMA_44_GOP]["insufficient_reason"] == "MISSING"
     add_points(db, "70201", "flow_fwd", [(now - timedelta(minutes=5), 1.0)])
     d = _dmas(db)
     assert d[DMA_44_GOP]["map_status"] == "normal" and d[DMA_442]["map_status"] == "normal"
     assert d[DMA_34]["map_status"] == "insufficient"
-    # AI đã có dòng OK cho vùng: theo AI, không theo đồng hồ
+
+
+def _status(db, dma_id, at, status="OK", reason=None):
     run = ai_run(db)
-    db.execute("""INSERT INTO ai.dma_status (company_id, dma_id, analysed_until, data_status, run_id)
-                  VALUES (%s, %s, now(), 'OK', %s)""", (COMPANY_ID, DMA_34, run["run_id"]))
-    assert _dmas(db)[DMA_34]["map_status"] == "normal"
+    db.execute("""INSERT INTO ai.dma_status (company_id, dma_id, analysed_until, data_status, insufficient_reason, run_id)
+                  VALUES (%s, %s, %s, %s, %s, %s)""", (COMPANY_ID, dma_id, at, status, reason, run["run_id"]))
+
+
+def test_ai_ok_is_only_valid_as_of_analysed_until(db):
+    now = datetime.now(VN)
+    for code in ("81087", "70101", "70201"):
+        add_points(db, code, "flow_fwd", [(now - timedelta(minutes=5), 1.0)])
+    _status(db, DMA_34, now - timedelta(minutes=30))
+    _status(db, DMA_442, now - timedelta(minutes=61))  # đồng hồ gửi số nhưng AI chưa phân tích tới
+    d = _dmas(db)
+    assert d[DMA_34]["map_status"] == "normal" and d[DMA_34]["insufficient_reason"] is None
+    assert d[DMA_442]["map_status"] == "insufficient" and d[DMA_442]["insufficient_reason"] == "MISSING"
+
+
+def test_ai_ok_but_meter_silent_is_never_normal(db):
+    _status(db, DMA_34, datetime.now(VN))
+    d = _dmas(db)[DMA_34]
+    assert d["map_status"] == "insufficient" and d["insufficient_reason"] == "MISSING"
+
+
+def test_open_alert_stays_leak_when_data_is_stale(db):
+    a = insert_alert(db, dma_id=DMA_442)
+    _status(db, DMA_442, datetime.now(VN) - timedelta(days=5))
+    d = _dmas(db)[DMA_442]
+    assert d["map_status"] == "leak" and d["insufficient_reason"] == "MISSING"
+    assert _flags(db, a["alert_id"]) == ["insufficient_data"]
 
 
 def _flags(db, alert_id):

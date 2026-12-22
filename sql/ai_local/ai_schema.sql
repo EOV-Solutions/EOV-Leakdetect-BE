@@ -128,6 +128,7 @@ CREATE TABLE ai.normal_profile (
     day_type text NOT NULL,
     slot_start time without time zone NOT NULL,
     period text,
+    period_name text,
     normal double precision NOT NULL,
     lower double precision NOT NULL,
     upper double precision NOT NULL,
@@ -394,3 +395,28 @@ CREATE TABLE ai.seq_counter (
     company_id uuid NOT NULL PRIMARY KEY,
     last_seq bigint DEFAULT 0 NOT NULL
 );
+
+
+-- Kết quả theo khung giờ (tài liệu AI CHOT-PHIA-AI-KHUNG-GIO.md 22/12, mục 3). Mỗi khung một dòng, số về muộn thì ghi đè.
+CREATE TABLE ai.period_summary (
+    company_id uuid NOT NULL,
+    meter_code text,
+    dma_id uuid,
+    quantity text NOT NULL,
+    period text NOT NULL,
+    period_name text NOT NULL,
+    period_start timestamp with time zone NOT NULL,
+    period_end timestamp with time zone NOT NULL,
+    normal double precision,
+    lower double precision,
+    upper double precision,
+    value double precision,
+    deviation_pct double precision,
+    anomaly_minutes integer DEFAULT 0 NOT NULL,
+    status text NOT NULL CHECK (status IN ('NORMAL', 'HIGH', 'LOW', 'INSUFFICIENT', 'EXCLUDED')),
+    note text,
+    run_id bigint,
+    CHECK ((meter_code IS NULL) <> (dma_id IS NULL))
+);
+CREATE UNIQUE INDEX period_summary_meter_key ON ai.period_summary (company_id, meter_code, quantity, period_start) WHERE meter_code IS NOT NULL;
+CREATE UNIQUE INDEX period_summary_dma_id_key ON ai.period_summary (company_id, dma_id, quantity, period_start) WHERE dma_id IS NOT NULL;

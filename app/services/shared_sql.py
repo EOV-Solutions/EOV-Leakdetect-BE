@@ -1,10 +1,10 @@
 """Quy tắc tính lúc đọc, dùng chung cho mọi gói (tệp chung, trưởng nhóm giữ). Một quy tắc chỉ viết một chỗ.
 
 - Quá hạn: cảnh báo 'assigned' (đội đang làm) có hạn trước hôm nay (ngày giờ VN).
-- Không gửi số: đồng hồ không có điểm đo nào (app.bulk_meter_scada) trong METER_NO_DATA_MINUTES (60) phút gần nhất.
-- Trạng thái DMA trên bản đồ (chỉ 3): Nghi rò nếu DMA có cảnh báo đang mở; không thì Thiếu dữ liệu nếu
-  ai.dma_status báo INSUFFICIENT; AI chưa có dòng cho DMA thì Thiếu dữ liệu khi có đồng hồ đang gắn
-  (đang hiệu lực, monitored) Không gửi số; còn lại Bình thường.
+- Mất tín hiệu: đồng hồ không có điểm đo nào (app.bulk_meter_scada) trong METER_NO_DATA_MINUTES (60) phút gần nhất.
+- Trạng thái DMA trên bản đồ (chỉ 3): Nghi rò rỉ nếu DMA có cảnh báo đang mở; không thì Thiếu dữ liệu nếu
+  ai.dma_status báo INSUFFICIENT, hoặc kết quả AI đã cũ (analysed_until quá METER_NO_DATA_MINUTES), hoặc có đồng hồ
+  đang gắn (đang hiệu lực, monitored) Mất tín hiệu; còn lại Bình thường. Kết quả AI chỉ đúng tới analysed_until.
 - Ghi số đo: READING_UPSERT_SQL, một dòng cho mỗi (đồng hồ, thời điểm); chỉ điền cột còn trống.
 - Nhãn cảnh báo: 4 nhãn lưu ở bảng (do gom và thao tác người đặt) + Quá hạn, Thiếu dữ liệu tính lúc đọc.
 """
@@ -38,15 +38,20 @@ def last_reading_lateral(alias: str = "m", name: str = "lr") -> str:
 LINK_CURRENT = "l.valid_from <= now() AND (l.valid_to IS NULL OR l.valid_to > now())"
 
 
+# Kết quả AI của vùng (bí danh ds) đã cũ: chỉ nói được tình trạng tới analysed_until. AI chưa có dòng: false.
+AI_STALE_EXPR = (
+    f"(ds.dma_id IS NOT NULL AND (ds.analysed_until IS NULL OR ds.analysed_until < now() - {_no_data_interval()}))"
+)
+
+
 # Mọi DMA của một công ty, kèm trạng thái bản đồ. Tham số: %(cid)s. Dùng như bảng con: SELECT … FROM (DMA_STATUS_SQL) x.
 DMA_STATUS_SQL = f"""
 SELECT d.dma_id, d.company_id, d.name, d.is_active,
        CASE WHEN oa.alert_id IS NOT NULL THEN 'leak'
-            WHEN ds.data_status = 'INSUFFICIENT' THEN 'insufficient'
-            WHEN ds.dma_id IS NULL AND nd.missing THEN 'insufficient'
+            WHEN ds.data_status = 'INSUFFICIENT' OR {AI_STALE_EXPR} OR nd.missing THEN 'insufficient'
             ELSE 'normal' END AS map_status,
-       CASE WHEN ds.data_status = 'INSUFFICIENT' THEN ds.insufficient_reason END AS insufficient_reason,
-       (ds.data_status = 'INSUFFICIENT') AS ai_insufficient,
+       CASE WHEN ds.data_status = 'INSUFFICIENT' THEN coalesce(ds.insufficient_reason, 'MISSING')
+            WHEN {AI_STALE_EXPR} OR nd.missing THEN 'MISSING' END AS insufficient_reason,
        ds.analysed_until,
        (SELECT count(DISTINCT l.meter_code) FROM app.meters l
          WHERE l.company_id = d.company_id AND l.dma_id = d.dma_id AND {LINK_CURRENT})::int AS meter_count,
@@ -75,7 +80,7 @@ array_remove(ARRAY[
     CASE WHEN a.state <> 'closed' AND a.flag_new_event THEN 'new_event' END,
     CASE WHEN a.state <> 'closed' AND a.flag_not_reduced THEN 'not_reduced_after_repair' END,
     CASE WHEN a.state <> 'closed' AND a.flag_close_suggested THEN 'close_suggested' END,
-    CASE WHEN a.state <> 'closed' AND ds.data_status = 'INSUFFICIENT' THEN 'insufficient_data' END
+    CASE WHEN a.state <> 'closed' AND (ds.data_status = 'INSUFFICIENT' OR {AI_STALE_EXPR}) THEN 'insufficient_data' END
 ], NULL)
 """
 

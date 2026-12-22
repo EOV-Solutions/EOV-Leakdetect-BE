@@ -11,3 +11,6 @@ __pycache__/
 logs/
 k8s/
 tests/
+# Chứa .env riêng của MinIO
+deploy/
+**/.env

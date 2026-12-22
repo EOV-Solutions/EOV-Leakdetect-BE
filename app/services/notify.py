@@ -7,9 +7,9 @@ thì mọi tiến trình API đang giữ kết nối SSE đều nhận được 
 Người nhận theo bảng "Ai nhận thông báo gì" (thiết kế Phần 7):
   | Khi nào                                   | Điều hành viên | Đội được giao     |
   | Cảnh báo mới                              | ✓              |                   |
-  | Nghi rò lần N · Nghi rò trở lại           | ✓              | ✓ nếu đang giao   |
+  | Nghi rò rỉ lần N · Nghi rò rỉ trở lại           | ✓              | ✓ nếu đang giao   |
   | Chưa giảm sau sửa · Đề xuất đóng          | ✓              |                   |
-  | Cần xử lý gấp                             | ✓              | ✓ nếu đang giao   |
+  | Khẩn cấp                             | ✓              | ✓ nếu đang giao   |
   | Ưu tiên tăng lên Cao                      | ✓              |                   |
   | Hiện trường gửi kết quả                   | ✓              |                   |
   | Được giao, giao lại, đổi hạn, huỷ việc    |                | ✓                 |
@@ -26,11 +26,11 @@ CHANNEL = "ld_events"
 
 KINDS = (
     "new_alert",  # Cảnh báo mới
-    "leak_event_n",  # Nghi rò lần N
-    "leak_resumed",  # Nghi rò trở lại
+    "leak_event_n",  # Nghi rò rỉ lần N
+    "leak_resumed",  # Nghi rò rỉ trở lại
     "not_reduced_after_repair",  # Chưa giảm sau sửa
     "close_suggested",  # Đề xuất đóng
-    "urgent",  # Cần xử lý gấp
+    "urgent",  # Khẩn cấp
     "event_retracted",  # Lần N đã rút lại khi đội đang làm: điều hành viên quyết có huỷ việc không
     "priority_high",  # Ưu tiên tăng lên Cao
     "field_report",  # Hiện trường gửi kết quả
@@ -108,11 +108,11 @@ def publish_alert_changed(conn: psycopg.Connection, company_id: UUID, alert_id: 
 
 _LABEL = {
     "new_alert": "Cảnh báo mới",
-    "leak_event_n": "Nghi rò lần {n}",
-    "leak_resumed": "Nghi rò trở lại",
+    "leak_event_n": "Nghi rò rỉ lần {n}",
+    "leak_resumed": "Nghi rò rỉ trở lại",
     "not_reduced_after_repair": "Chưa giảm sau sửa",
     "close_suggested": "Đề xuất đóng",
-    "urgent": "Cần xử lý gấp",
+    "urgent": "Khẩn cấp",
     "event_retracted": "Lần {n} đã rút lại",
     "priority_high": "Ưu tiên tăng lên Cao",
     "field_report": "Hiện trường gửi kết quả",
@@ -125,7 +125,7 @@ _LABEL = {
 
 
 def notification_text(kind: str, alert_no: str, dma_name: str, n: int | None = None, due=None) -> str:
-    """Câu thông báo thống nhất: "Nghi rò lần 2: C-0007 · DMA 44.1", "Được giao: C-0007 · DMA 44.1, hạn 20/12"."""
+    """Câu thông báo thống nhất: "Nghi rò rỉ lần 2: C-0007 · DMA 44.1", "Được giao: C-0007 · DMA 44.1, hạn 20/12"."""
     label = _LABEL[kind].format(n=n)
     text = f"{label}: {alert_no} · {dma_name}"
     if due is not None and kind in ("assigned", "reassigned", "due_changed"):

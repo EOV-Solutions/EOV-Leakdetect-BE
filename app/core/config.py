@@ -38,23 +38,26 @@ class Settings(BaseSettings):
 
     # Cổng nhận tin AI (POST /api/ai/run-finished): khoá AI gửi trong X-API-KEY.
     AI_CALLBACK_KEY: str = ""
-    # Dịch vụ AI (POST /ai/v1/notify). Chưa có: để trống, BE chỉ ghi nhật ký lời báo (bản giả).
+    # Dịch vụ AI (POST /ai/v1/notify): địa chỉ và khoá ở .env.
     AI_SERVICE_URL: str = ""
     AI_API_KEY: str = ""
     AI_TIMEOUT_SECONDS: int = 10
+    # false: tạm không báo AI có số mới và không gom kết quả AI thành cảnh báo (ví dụ lúc AI đang thay số).
+    # Mốc đã báo, đã đọc giữ nguyên; bật lại thì làm tiếp từ đó.
+    AI_SYNC_ENABLED: bool = True
 
     # Việc nền
     INGEST_INTERVAL_SECONDS: int = 300  # việc nền 1 chạy 5 phút một lần, 24/7
     INGEST_BACKFILL_DAYS: int = 7  # (đồng hồ, thông số) chưa có điểm nào: lấy lùi bao nhiêu ngày
     INGEST_CHUNK_HOURS: int = 72  # mỗi lời gọi /history lấy tối đa bao nhiêu giờ
     EKMAP_TIMEOUT_SECONDS: int = 30
-    METER_NO_DATA_MINUTES: int = 60  # quá 1 giờ không có số = "Không gửi số"
+    METER_NO_DATA_MINUTES: int = 60  # quá 1 giờ không có số = "Mất tín hiệu"
 
-    # Ảnh hiện trường: lưu MinIO, DB chỉ giữ URL (field_reports.photo_urls). Chưa có máy MinIO: để trống.
+    # Ảnh hiện trường: lưu MinIO (deploy/minio), DB giữ khoá (field_reports.photo_urls).
     MINIO_ENDPOINT: str = ""
     MINIO_ACCESS_KEY: str = ""
     MINIO_SECRET_KEY: str = ""
-    MINIO_BUCKET: str = "leakdetect-photos"
+    MINIO_BUCKET: str = "report"
     MINIO_SECURE: bool = True
     PHOTO_MAX_BYTES: int = 10 * 1024 * 1024
     PHOTO_MAX_COUNT: int = 10

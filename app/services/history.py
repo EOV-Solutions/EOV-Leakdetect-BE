@@ -4,6 +4,7 @@ Ghi trong cùng giao dịch với thay đổi. `actor_user_id=None` = hệ thố
 `text` là câu tiếng Việt viết sẵn để FE hiện nguyên văn (HistoryEntry.text).
 """
 
+from datetime import datetime
 from uuid import UUID
 
 import psycopg
@@ -22,13 +23,15 @@ def add_history(
     text: str,
     actor_user_id: UUID | None = None,
     data: dict | None = None,
+    at: datetime | None = None,
 ) -> None:
+    """at: lúc xảy ra, khi ghi muộn hơn lúc xảy ra (bộ gom đọc bù); trống = bây giờ. Không ghi giờ tương lai."""
     if entity_type not in ENTITY_TYPES:
         raise ValueError(f"entity_type không hợp lệ: {entity_type}")
     conn.execute(
-        """INSERT INTO app.history (company_id, actor_user_id, entity_type, entity_id, action, text, data)
-           VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-        (company_id, actor_user_id, entity_type, str(entity_id), action, text, Jsonb(data or {})),
+        """INSERT INTO app.history (company_id, actor_user_id, entity_type, entity_id, action, text, data, at)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, least(%s::timestamptz, now()))""",
+        (company_id, actor_user_id, entity_type, str(entity_id), action, text, Jsonb(data or {}), at),
     )
 
 
