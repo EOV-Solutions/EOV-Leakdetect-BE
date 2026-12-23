@@ -96,7 +96,7 @@ def test_ended_event_shows_lost_only(db, op_client):
 
 def test_detail_shape(db, op_client, operator, field_user):
     db.execute("INSERT INTO ai.method (company_id, method_version, is_current, rules) VALUES (%s, 'v1', true, %s)",
-               (COMPANY_ID, Jsonb([{"code": "NIGHT_COUNT", "name": "Đếm đêm vượt"}])))
+               (COMPANY_ID, Jsonb([{"code": "NIGHT_COUNT", "name_vi": "Đếm đêm vượt", "description_vi": "…"}])))
     a = insert_alert(db, events=[
         ev("E-1", status="ENDED", started_at_est=t("2026-12-05 01:00"), ended_at=t("2026-12-10 01:00")),
         ev("E-2", detected_by=["NIGHT_COUNT", "LA"], trend="RISING")], state="reported", team_id=field_user["team_id"])

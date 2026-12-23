@@ -1,13 +1,14 @@
-"""Tổng quan và tình trạng phân tích: GET /overview[/compare|/dma-days], GET /ai/status. Đặc tả: API.md mục 8."""
+"""Tổng quan và tình trạng phân tích: GET /overview[/compare|/dma-nights|/usual], GET /ai/status. Đặc tả: API.md mục 8."""
 
-from typing import Literal
+from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import Principal, require_operator
 from app.core.config import TZ
 from app.db.pool import fetch_all, fetch_one
-from app.services.network import compare_series, dma_days
+from app.services.network import MAX_LINES, against_usual, compare_series, dma_nights
 from app.services.shared_sql import DMA_STATUS_SQL, LINK_CURRENT, OVERDUE_EXPR, last_reading_lateral, sending_expr
 
 router = APIRouter(tags=["overview"])
@@ -82,13 +83,27 @@ def get_overview(months: int = Query(6, ge=1, le=24), p: Principal = Depends(req
 
 
 @router.get("/overview/compare")
-def get_compare(days: Literal["1", "7", "30"] = "7", p: Principal = Depends(require_operator)) -> dict:
-    return compare_series(p.company_id, int(days))
+def get_compare(
+    days: Literal["1", "7", "30"] = "7",
+    dma_id: Annotated[list[UUID], Query(max_length=MAX_LINES)] = [],  # noqa: B006
+    meter_code: Annotated[list[str], Query(max_length=MAX_LINES)] = [],  # noqa: B006
+    p: Principal = Depends(require_operator),
+) -> dict:
+    return compare_series(p.company_id, int(days), dma_id, meter_code)
 
 
-@router.get("/overview/dma-days")
-def get_dma_days(days: int = Query(14, ge=8, le=60), p: Principal = Depends(require_operator)) -> dict:
-    return dma_days(p.company_id, days)
+@router.get("/overview/dma-nights")
+def get_dma_nights(nights: int = Query(14, ge=8, le=60), p: Principal = Depends(require_operator)) -> dict:
+    return dma_nights(p.company_id, nights)
+
+
+@router.get("/overview/usual")
+def get_against_usual(
+    of: Literal["dma_flow", "meter_flow", "meter_pressure"],
+    days: Literal["1", "7", "30"] = "7",
+    p: Principal = Depends(require_operator),
+) -> dict:
+    return against_usual(p.company_id, int(days), of)
 
 
 @router.get("/ai/status")

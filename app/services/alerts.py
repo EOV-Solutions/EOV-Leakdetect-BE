@@ -65,7 +65,7 @@ FROM app.events WHERE company_id = %s AND alert_id = ANY(%s) ORDER BY alert_id, 
 
 def _rule_names(conn: psycopg.Connection, company_id: UUID) -> dict[str, str]:
     rows = conn.execute(
-        """SELECT r->>'code' AS code, r->>'name' AS name
+        """SELECT r->>'code' AS code, coalesce(r->>'name_vi', r->>'name') AS name
            FROM ai.method m CROSS JOIN LATERAL jsonb_array_elements(m.rules) r
            WHERE m.company_id = %s AND m.is_current AND jsonb_typeof(m.rules) = 'array'""",
         (company_id,),

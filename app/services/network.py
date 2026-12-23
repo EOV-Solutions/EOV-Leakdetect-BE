@@ -4,15 +4,19 @@
   (đối chiếu 23/12 với ai.series: khớp ở mọi khung).
 - Lưu lượng DMA: tổng đồng hồ vào − tổng đồng hồ ra, theo hiệu lực của từng dòng app.meters tại khung đó.
   Không có đồng hồ nào gắn, hoặc một đồng hồ thiếu số: khung đó trống.
-- Sản lượng ngày (m³) = lưu lượng trung bình × 24. Lưu lượng ban đêm (m³/h) = trung vị các khung 01:00–05:00.
-  Có số ở dưới 90% số khung thì để trống.
+- Lưu lượng ban đêm (m³/h) = trung vị các khung 01:00–05:00. Có số ở dưới 90% số khung thì để trống.
+- "Mọi khi" = mức giữa (trung vị) của 7 ngày trước, cùng giờ. Không dùng trung bình: một ngày sự cố kéo lệch cả tuần sau.
+- Một công ty có thể có vài chục DMA, đồng hồ: biểu đồ đường chỉ đọc số đo của những cái được hỏi (tối đa MAX_LINES),
+  bảng ban đêm chỉ đọc số đo 01:00–05:00, bảng màu gom sẵn theo ô (HEAT_STEP) trong SQL.
 """
 
 from datetime import date, datetime, time, timedelta
-from statistics import fmean, median
+from math import ceil, floor
+from statistics import median
 from uuid import UUID
 
 from app.api.scope import VN
+from app.core.config import TZ
 from app.db.pool import fetch_all, fetch_one
 
 FRAME = timedelta(minutes=15)
@@ -20,133 +24,183 @@ DAY = timedelta(days=1)
 PER_DAY = 96
 NIGHT = range(4, 20)  # khung 01:00 tới trước 05:00
 ENOUGH = 0.9
-COMPARE_DAYS = 7  # so với trung bình 7 ngày trước
-COMPARE_MIN = 4  # ít hơn chừng này ngày có số thì không so
+MAX_LINES = 8  # số DMA, số đồng hồ tối đa một lần hỏi
+BEFORE_DAYS = 7  # "mọi khi": mức giữa 7 ngày (đêm) trước
+BEFORE_MIN = 4  # ít hơn chừng này ngày có số thì không so
+HEAT_STEP = {1: timedelta(minutes=30), 7: timedelta(hours=1), 30: timedelta(hours=4)}  # số ngày xem → bề rộng một ô
 
 _FRAMES = """
 SELECT b.meter_code, date_bin('15 minutes'::interval, b.measured_at, '2000-01-01 00:00:00+07'::timestamptz) AS ts,
        avg(b.flow_fwd) - coalesce(avg(b.flow_rev), 0) AS q, avg(b.pressure) AS p
 FROM app.bulk_meter_scada b
 WHERE b.company_id = %(cid)s AND b.meter_code = ANY(%(codes)s) AND b.measured_at >= %(f)s AND b.measured_at < %(t)s
-GROUP BY 1, 2
+"""
+_AT_NIGHT = f"""
+  AND (b.measured_at AT TIME ZONE '{TZ}')::time >= '01:00' AND (b.measured_at AT TIME ZONE '{TZ}')::time < '05:00'
 """
 
-_LINKS = """
-SELECT m.meter_code, m.name, m.dma_id, m.sign, m.valid_from, m.valid_to, m.is_active, d.name AS dma_name
-FROM app.meters m JOIN app.dmas d ON d.dma_id = m.dma_id
-WHERE m.company_id = %(cid)s AND d.is_active
-ORDER BY d.name, m.sign DESC, m.meter_code, m.valid_from
+# Gom các khung 15 phút thành ô rộng hơn; ô có số ở dưới nửa số khung thì để trống.
+_BINS = """
+SELECT meter_code, date_bin(%(step)s, ts, '2000-01-01 00:00:00+07'::timestamptz) AS ts,
+       CASE WHEN count(q) >= %(need)s THEN avg(q) END AS q, CASE WHEN count(p) >= %(need)s THEN avg(p) END AS p
+FROM ({frames}) f GROUP BY 1, 2
 """
 
 Values = list[float | None]
 
 
-def _floor(at: datetime) -> datetime:
-    at = at.astimezone(VN)
-    return at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+def _floor(at: datetime, step: timedelta = FRAME) -> datetime:
+    day = at.astimezone(VN).replace(hour=0, minute=0, second=0, microsecond=0)
+    return day + (at - day) // step * step
 
 
 def _midnight(d: date) -> datetime:
     return datetime.combine(d, time(), VN)
 
 
-class Network:
-    """Số đo của mọi đồng hồ một công ty trong [start, end), xếp theo khung 15 phút."""
+class Frames:
+    """Số đo của một số đồng hồ trong [start, end), xếp theo ô rộng `step` (mặc định khung 15 phút)."""
 
-    def __init__(self, company_id: UUID, start: datetime, end: datetime):
-        self.start, self.n = start, int((end - start) / FRAME)
-        self.links = fetch_all(_LINKS, {"cid": company_id})
-        codes = sorted({x["meter_code"] for x in self.links})
+    def __init__(self, company_id: UUID, codes: set[str], start: datetime, end: datetime, *,
+                 step: timedelta = FRAME, night_only: bool = False):
+        self.start, self.step, self.n = start, step, int((end - start) / step)
         self.q: dict[str, Values] = {c: [None] * self.n for c in codes}
         self.p: dict[str, Values] = {c: [None] * self.n for c in codes}
-        for r in fetch_all(_FRAMES, {"cid": company_id, "codes": codes, "f": start, "t": end}):
-            i = int((r["ts"] - start) / FRAME)
+        if not codes:
+            return
+        sql = _FRAMES + (_AT_NIGHT if night_only else "") + "GROUP BY 1, 2"
+        if step > FRAME:
+            sql = _BINS.replace("{frames}", sql)
+        q = {"cid": company_id, "codes": list(codes), "f": start, "t": end, "step": step, "need": step / FRAME / 2}
+        for r in fetch_all(sql, q):
+            i = int((r["ts"] - start) / step)
             self.q[r["meter_code"]][i], self.p[r["meter_code"]][i] = r["q"], r["p"]
-        self.dmas = fetch_all(
-            "SELECT dma_id, name FROM app.dmas WHERE company_id = %s AND is_active ORDER BY name", (company_id,)
-        )
 
-    def _index(self, at: datetime | None) -> int:
-        """Khung đầu tiên không sớm hơn `at` (None: hết khoảng)."""
-        if at is None:
-            return self.n
-        return max(0, min(self.n, -((self.start - at) // FRAME)))
+    def _at(self, at: datetime | None) -> float:
+        """Vị trí của một thời điểm tính theo ô, trong 0..n (None: hết khoảng)."""
+        return self.n if at is None else max(0, min(self.n, (at - self.start) / self.step))
 
-    def dma_flow(self, dma_id: UUID) -> Values:
+    def net_flow(self, links: list[dict]) -> Values:
+        """Tổng vào − tổng ra của các dòng app.meters thuộc một DMA. Dòng chỉ hiệu lực một phần ô thì ô đó trống."""
         total: Values = [None] * self.n
         missing = [False] * self.n
-        for x in self.links:
-            if x["dma_id"] != dma_id:
-                continue
+        for x in links:
             q = self.q[x["meter_code"]]
-            for i in range(self._index(x["valid_from"]), self._index(x["valid_to"])):
-                if q[i] is None:
+            a, b = self._at(x["valid_from"]), self._at(x["valid_to"])
+            for i in range(floor(a), ceil(b)):
+                if q[i] is None or i < a or i + 1 > b:
                     missing[i] = True
                 else:
                     total[i] = (total[i] or 0.0) + x["sign"] * q[i]
         return [None if m else v for v, m in zip(total, missing, strict=True)]
 
-    def meters(self) -> list[dict]:
-        """Đồng hồ đang dùng. Thứ tự theo DMA mà đồng hồ đang cấp vào, để màu của đồng hồ khớp màu của DMA đó."""
-        rows: dict[str, dict] = {}
-        for x in sorted(self.links, key=lambda x: (x["sign"] < 0, x["valid_to"] is not None)):  # sắp ổn định
-            if x["is_active"]:
-                rows.setdefault(x["meter_code"], {"meter_code": x["meter_code"], "name": x["name"]})
-        return list(rows.values())
+
+def _dmas(company_id: UUID, only: list[UUID] | None = None) -> list[dict]:
+    """DMA đang dùng, kèm các dòng app.meters của nó. DMA của công ty khác hoặc không có thì bỏ qua."""
+    q = {"cid": company_id, "only": only}
+    where = "" if only is None else "AND d.dma_id = ANY(%(only)s)"
+    dmas = fetch_all(
+        f"SELECT d.dma_id, d.name FROM app.dmas d WHERE d.company_id = %(cid)s AND d.is_active {where} ORDER BY d.name", q
+    )
+    links: dict[UUID, list[dict]] = {d["dma_id"]: [] for d in dmas}
+    for x in fetch_all(
+        f"""SELECT d.dma_id, d.meter_code, d.sign, d.valid_from, d.valid_to
+            FROM app.meters d WHERE d.company_id = %(cid)s {where}""", q
+    ):
+        if x["dma_id"] in links:
+            links[x["dma_id"]].append(x)
+    return [{**d, "links": links[d["dma_id"]]} for d in dmas]
+
+
+def _codes(dmas: list[dict]) -> set[str]:
+    return {x["meter_code"] for d in dmas for x in d["links"]}
 
 
 def _out(values: Values) -> Values:
     return [None if v is None else round(v, 4) for v in values]
 
 
+def _usual(before: Values) -> float | None:
+    have = [v for v in before if v is not None]
+    return round(median(have), 4) if len(have) >= BEFORE_MIN else None
+
+
 def _until(company_id: UUID) -> datetime | None:
     return fetch_one("SELECT readings_until AS at FROM app.companies WHERE company_id = %s", (company_id,))["at"]
 
 
-def compare_series(company_id: UUID, days: int) -> dict:
-    """Lưu lượng của mọi DMA; lưu lượng, áp lực của mọi đồng hồ tổng: `days` ngày tới khung có số mới nhất."""
+def compare_series(company_id: UUID, days: int, dma_ids: list[UUID], meter_codes: list[str]) -> dict:
+    """Lưu lượng của các DMA, lưu lượng và áp lực của các đồng hồ được hỏi: `days` ngày tới khung có số mới nhất."""
     at = _until(company_id)
     if at is None:
         return {"from": None, "to": None, "dmas": [], "meters": []}
     end = _floor(at) + FRAME
-    net = Network(company_id, end - days * DAY, end)
+    dmas = _dmas(company_id, dma_ids) if dma_ids else []
+    meters = fetch_all(
+        """SELECT DISTINCT ON (meter_code) meter_code, name FROM app.meters
+           WHERE company_id = %s AND meter_code = ANY(%s) ORDER BY meter_code, valid_from DESC""",
+        (company_id, meter_codes),
+    ) if meter_codes else []
+    fr = Frames(company_id, _codes(dmas) | {m["meter_code"] for m in meters}, end - days * DAY, end)
     return {
-        "from": net.start,
+        "from": fr.start,
         "to": end,
-        "dmas": [{**d, "flow": _out(net.dma_flow(d["dma_id"]))} for d in net.dmas],
-        "meters": [{**m, "flow": _out(net.q[m["meter_code"]]), "pressure": _out(net.p[m["meter_code"]])}
-                   for m in net.meters()],
+        "dmas": [{"dma_id": d["dma_id"], "name": d["name"], "flow": _out(fr.net_flow(d["links"]))} for d in dmas],
+        "meters": [{**m, "flow": _out(fr.q[m["meter_code"]]), "pressure": _out(fr.p[m["meter_code"]])} for m in meters],
     }
 
 
-def _enough(values: Values, want: int) -> list[float]:
-    have = [v for v in values if v is not None]
-    return have if len(have) >= ENOUGH * want else []
+def _night(flow: Values) -> float | None:
+    have = [v for v in flow if v is not None]
+    return round(median(have), 4) if len(have) >= ENOUGH * len(NIGHT) else None
 
 
-def _latest(values: Values) -> dict:
-    """Ngày cuối và trung bình các ngày trước đó."""
-    before = [v for v in values[-1 - COMPARE_DAYS:-1] if v is not None]
-    return {"value": values[-1], "before": round(fmean(before), 4) if len(before) >= COMPARE_MIN else None}
-
-
-def dma_days(company_id: UUID, days: int) -> dict:
-    """Sản lượng ngày và lưu lượng ban đêm của mọi DMA, `days` ngày tới ngày (đêm) đã qua hết gần nhất."""
+def dma_nights(company_id: UUID, nights: int) -> dict:
+    """Lưu lượng ban đêm của mọi DMA, `nights` đêm tới đêm đã qua hết gần nhất."""
     at = _until(company_id)
     if at is None:
-        return {"day": None, "night": None, "dmas": []}
+        return {"night": None, "dmas": []}
     end = _floor(at) + FRAME
-    today = end.date()  # ngày chưa hết (hoặc 00:00 của ngày kế khi ngày trước vừa đủ)
-    last_day = today - DAY
-    last_night = today if end >= _midnight(today) + NIGHT.stop * FRAME else last_day
-    first = last_day - (days - 1) * DAY
-    net = Network(company_id, _midnight(first), _midnight(today + DAY))
+    last = end.date() if end >= _midnight(end.date()) + NIGHT.stop * FRAME else end.date() - DAY
+    dmas = _dmas(company_id)
+    fr = Frames(company_id, _codes(dmas), _midnight(last - (nights - 1) * DAY), _midnight(last + DAY), night_only=True)
     out = []
-    for d in net.dmas:
-        flow = net.dma_flow(d["dma_id"])
-        by_day = [flow[i:i + PER_DAY] for i in range(0, net.n, PER_DAY)]  # days + 1 ngày, ngày cuối là hôm nay
-        volume = [round(fmean(v) * 24, 1) if (v := _enough(x, PER_DAY)) else None for x in by_day[:days]]
-        nights = [round(median(v), 4) if (v := _enough([x[i] for i in NIGHT], len(NIGHT))) else None for x in by_day]
-        nights = nights[1:] if last_night == today else nights[:-1]
-        out.append({**d, "volume": volume, "night": nights, "volume_last": _latest(volume), "night_last": _latest(nights)})
-    return {"day": last_day, "night": last_night, "dmas": out}
+    for d in dmas:
+        flow = fr.net_flow(d["links"])
+        values = [_night(flow[i + NIGHT.start:i + NIGHT.stop]) for i in range(0, fr.n, PER_DAY)]
+        out.append({"dma_id": d["dma_id"], "name": d["name"], "nights": values,
+                    "usual": _usual(values[-1 - BEFORE_DAYS:-1])})
+    return {"night": last, "dmas": out}
+
+
+def against_usual(company_id: UUID, days: int, of: str) -> dict:
+    """Mọi DMA (of = "dma_flow") hoặc mọi đồng hồ đang dùng ("meter_flow", "meter_pressure"): số từng ô và mọi khi cùng giờ."""
+    at = _until(company_id)
+    step = HEAT_STEP[days]
+    out = {"from": None, "to": None, "step_minutes": int(step / timedelta(minutes=1)), "rows": []}
+    if at is None:
+        return out
+    end = _floor(at + FRAME, step)  # chỉ những ô đã trọn
+    start = end - days * DAY
+    first = start - BEFORE_DAYS * DAY
+    if of == "dma_flow":
+        dmas = _dmas(company_id)
+        fr = Frames(company_id, _codes(dmas), first, end, step=step)
+        rows = [(d["dma_id"], d["name"], fr.net_flow(d["links"])) for d in dmas]
+    else:
+        meters = fetch_all(
+            """SELECT DISTINCT ON (meter_code) meter_code, name FROM app.meters
+               WHERE company_id = %s AND is_active ORDER BY meter_code, valid_from DESC""", (company_id,)
+        )
+        fr = Frames(company_id, {m["meter_code"] for m in meters}, first, end, step=step)
+        have = fr.q if of == "meter_flow" else fr.p
+        rows = [(m["meter_code"], m["name"], have[m["meter_code"]]) for m in meters]
+    day = int(DAY / step)
+    skip = BEFORE_DAYS * day
+    out["from"], out["to"] = start, end
+    out["rows"] = [
+        {"id": i, "name": name, "values": _out(v[skip:]),
+         "usual": [_usual(v[k - skip:k:day]) for k in range(skip, len(v))]}
+        for i, name, v in rows
+    ]
+    return out

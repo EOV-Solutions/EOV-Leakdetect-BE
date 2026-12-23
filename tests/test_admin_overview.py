@@ -35,7 +35,8 @@ ADMIN_CALLS = [
     ("GET", "/users", None), ("POST", "/users", NEW), ("PUT", f"/users/{NOWHERE}", NEW), ("DELETE", f"/users/{NOWHERE}", None),
     ("PUT", f"/users/{NOWHERE}/team", {"team_id": None}), ("GET", "/teams", None), ("POST", "/teams", {"name": "A"}),
     ("PUT", f"/teams/{NOWHERE}", {"name": "A"}), ("DELETE", f"/teams/{NOWHERE}", None),
-    ("GET", "/overview", None), ("GET", "/overview/compare", None), ("GET", "/overview/dma-days", None),
+    ("GET", "/overview", None), ("GET", "/overview/compare", None), ("GET", "/overview/dma-nights", None),
+    ("GET", "/overview/usual?of=dma_flow", None),
     ("GET", "/ai/status", None),
 ]
 
@@ -246,31 +247,45 @@ def _until(db, at: str):
     db.execute("UPDATE app.companies SET readings_until = %s WHERE company_id = %s", (t(at), COMPANY_ID))
 
 
+def _compare(op_client, *, days=1, dmas=(), meters=()):
+    q = [("days", days), *[("dma_id", str(x)) for x in dmas], *[("meter_code", x) for x in meters]]
+    return op_client.get(f"{API}/overview/compare", params=q)
+
+
 def test_compare_flow_in_minus_out(db, op_client):
     _fill(db, "70101", "2026-12-10", 30.0)
     _fill(db, "70201", "2026-12-10", 12.0, range(90))
     _fill(db, "70101", "2026-12-10", 21.0, parameter="pressure")
     _until(db, "2026-12-10 23:49")
-    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
+    r = _compare(op_client, dmas=(DMA_44_GOP, DMA_442, DMA_34), meters=("70101", "70201")).json()
     assert r["from"] == "2026-12-10T00:00:00+07:00" and r["to"] == "2026-12-11T00:00:00+07:00"
     flow = {d["dma_id"]: d["flow"] for d in r["dmas"]}
     assert flow[str(DMA_44_GOP)] == [18.0] * 90 + [None] * 6  # đồng hồ ra thiếu số: để trống, không lấy số đồng hồ vào
     assert flow[str(DMA_442)] == [12.0] * 90 + [None] * 6
     assert flow[str(DMA_34)] == [None] * 96
     m = {x["meter_code"]: x for x in r["meters"]}
-    assert [x["meter_code"] for x in r["meters"]] == ["81087", "70101", "70201"]  # theo DMA mà đồng hồ cấp vào
     assert m["70101"]["pressure"] == [21.0] * 96 and m["70201"]["pressure"] == [None] * 96
-    assert op_client.get(f"{API}/overview/compare", params={"days": 5}).status_code == 422
+
+
+def test_compare_only_what_is_asked(db, op_client, other):
+    """Chỉ trả những cái được hỏi; của công ty khác thì bỏ qua; quá 8 cái thì từ chối."""
+    _fill(db, "70201", "2026-12-10", 12.0)
+    _until(db, "2026-12-10 23:49")
+    r = _compare(op_client, dmas=(DMA_442, other["dma_id"]), meters=("khong-co",)).json()
+    assert [d["dma_id"] for d in r["dmas"]] == [str(DMA_442)] and r["meters"] == []
+    r = _compare(op_client).json()
+    assert r["dmas"] == r["meters"] == [] and r["to"] == "2026-12-11T00:00:00+07:00"
+    assert _compare(op_client, days=5).status_code == 422
+    assert _compare(op_client, dmas=[DMA_442] * 9).status_code == 422
+    assert _compare(op_client, meters=["70201"] * 9).status_code == 422
 
 
 def test_compare_subtracts_reverse_flow(db, op_client):
     _fill(db, "70201", "2026-12-10", 12.0)
     _fill(db, "70201", "2026-12-10", 5.0, range(4), parameter="flow_rev")
     _until(db, "2026-12-10 23:49")
-    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
-    want = [7.0] * 4 + [12.0] * 92
-    assert next(x["flow"] for x in r["meters"] if x["meter_code"] == "70201") == want
-    assert next(d["flow"] for d in r["dmas"] if d["dma_id"] == str(DMA_442)) == want
+    r = _compare(op_client, dmas=(DMA_442,), meters=("70201",)).json()
+    assert r["meters"][0]["flow"] == r["dmas"][0]["flow"] == [7.0] * 4 + [12.0] * 92
 
 
 def test_compare_only_while_linked(db, op_client):
@@ -278,38 +293,80 @@ def test_compare_only_while_linked(db, op_client):
     db.execute("UPDATE app.meters SET valid_from = %s WHERE dma_id = %s", (t("2026-12-10 09:00"), DMA_442))
     _fill(db, "70201", "2026-12-10", 12.0)
     _until(db, "2026-12-10 23:49")
-    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
-    assert next(d["flow"] for d in r["dmas"] if d["dma_id"] == str(DMA_442)) == [None] * 36 + [12.0] * 60
-    assert next(x["flow"] for x in r["meters"] if x["meter_code"] == "70201") == [12.0] * 96
+    r = _compare(op_client, dmas=(DMA_442,), meters=("70201",)).json()
+    assert r["dmas"][0]["flow"] == [None] * 36 + [12.0] * 60
+    assert r["meters"][0]["flow"] == [12.0] * 96
 
 
-def test_dma_days(db, op_client):
-    for i in range(1, 9):  # 01–08/12, mỗi ngày thêm 1 m³/h
-        _fill(db, "81087", f"2026-12-0{i}", float(i))
-    _fill(db, "81087", "2026-12-09", 20.0, range(87))  # đủ 90%
-    _fill(db, "81087", "2026-12-10", 30.0, range(20))  # tới 05:00
+def _nights(op_client, dma_id, nights=8) -> tuple[str, dict]:
+    r = op_client.get(f"{API}/overview/dma-nights", params={"nights": nights}).json()
+    assert len(r["dmas"]) == 3
+    return r["night"], next(x for x in r["dmas"] if x["dma_id"] == str(dma_id))
+
+
+def test_dma_nights(db, op_client):
+    for i in range(1, 10):  # đêm 01–09/12, mỗi đêm thêm 1 m³/h; ban ngày số khác hẳn, không được lẫn vào
+        _fill(db, "81087", f"2026-12-0{i}", float(i), range(4, 20))
+        _fill(db, "81087", f"2026-12-0{i}", 99.0, [*range(4), *range(20, 96)])
+    _fill(db, "81087", "2026-12-10", 30.0, range(4, 20))
     _until(db, "2026-12-10 04:49")
-    r = op_client.get(f"{API}/overview/dma-days", params={"days": 9}).json()
-    assert r["day"] == "2026-12-09" and r["night"] == "2026-12-10"
-    d = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_34))
-    assert d["volume"] == [24.0 * i for i in range(1, 9)] + [480.0]
-    assert d["volume_last"] == {"value": 480.0, "before": 120.0}  # trung bình 02–08/12
-    assert d["night"] == [float(i) for i in range(2, 9)] + [20.0, 30.0]
-    empty = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_442))
-    assert empty["volume"] == [None] * 9 and empty["volume_last"] == {"value": None, "before": None}
+    night, d = _nights(op_client, DMA_34, 9)
+    assert night == "2026-12-10" and d["nights"] == [float(i) for i in range(2, 10)] + [30.0]
+    assert d["usual"] == 6.0  # mức giữa đêm 03–09/12
+    assert _nights(op_client, DMA_442)[1] | {"name": ""} == {
+        "dma_id": str(DMA_442), "name": "", "nights": [None] * 8, "usual": None}
 
 
-def test_dma_days_not_enough_readings(db, op_client):
-    _fill(db, "81087", "2026-12-08", 5.0)
-    _fill(db, "81087", "2026-12-09", 5.0, range(86))  # dưới 90%
+def test_dma_nights_not_enough_readings(db, op_client):
+    _fill(db, "81087", "2026-12-08", 5.0, range(4, 19))  # 15 trong 16 khung: đủ 90%
+    _fill(db, "81087", "2026-12-09", 5.0, range(4, 18))  # 14 khung: thiếu
     _until(db, "2026-12-10 03:00")  # đêm chưa hết: đêm gần nhất vẫn là đêm 09
-    r = op_client.get(f"{API}/overview/dma-days", params={"days": 8}).json()
-    assert r["day"] == r["night"] == "2026-12-09"
-    d = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_34))
-    assert d["volume"] == [None] * 6 + [120.0, None] and d["night"] == [None] * 6 + [5.0, 5.0]
-    assert d["volume_last"] == {"value": None, "before": None}
+    night, d = _nights(op_client, DMA_34)
+    assert night == "2026-12-09" and d["nights"] == [None] * 6 + [5.0, None] and d["usual"] is None
 
 
 def test_compare_without_readings(op_client):
-    assert op_client.get(f"{API}/overview/compare").json() == {"from": None, "to": None, "dmas": [], "meters": []}
-    assert op_client.get(f"{API}/overview/dma-days").json() == {"day": None, "night": None, "dmas": []}
+    assert _compare(op_client, dmas=(DMA_442,)).json() == {"from": None, "to": None, "dmas": [], "meters": []}
+    assert op_client.get(f"{API}/overview/dma-nights").json() == {"night": None, "dmas": []}
+
+
+def _usual(op_client, of, days=1) -> dict:
+    r = op_client.get(f"{API}/overview/usual", params={"of": of, "days": days})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_against_usual(db, op_client):
+    """Mọi khi = mức giữa cùng giờ của 7 ngày trước: một ngày sự cố không kéo lệch."""
+    for i in range(3, 10):
+        _fill(db, "70201", f"2026-12-0{i}", 0.0 if i == 5 else 10.0)
+        _fill(db, "70201", f"2026-12-0{i}", 20.0, parameter="pressure")
+    _fill(db, "70201", "2026-12-10", 14.0)
+    _fill(db, "70201", "2026-12-10", 9.0, range(88, 96), parameter="pressure")
+    _until(db, "2026-12-10 23:49")
+    r = _usual(op_client, "dma_flow")
+    assert (r["from"], r["to"], r["step_minutes"]) == ("2026-12-10T00:00:00+07:00", "2026-12-11T00:00:00+07:00", 30)
+    d = next(x for x in r["rows"] if x["id"] == str(DMA_442))
+    assert d["values"] == [14.0] * 48 and d["usual"] == [10.0] * 48
+    m = {x["id"]: x for x in _usual(op_client, "meter_pressure")["rows"]}
+    assert set(m) == {"70101", "70201", "81087"} and m["70101"]["values"] == [None] * 48
+    assert m["70201"]["values"] == [None] * 44 + [9.0] * 4 and m["70201"]["usual"] == [20.0] * 48
+    week = next(x for x in _usual(op_client, "meter_flow", 7)["rows"] if x["id"] == "70201")
+    assert week["values"][-25:] == [10.0] + [14.0] * 24 and week["usual"][-24:] == [10.0] * 24
+    assert week["usual"][:24] == [None] * 24  # mới có 0 ngày trước đó
+    assert op_client.get(f"{API}/overview/usual", params={"of": "khac"}).status_code == 422
+
+
+def test_against_usual_whole_cells_only(db, op_client):
+    """Ô chưa trọn thì chưa hiện; ô thiếu quá nửa số khung, ô mà đồng hồ đổi DMA giữa chừng thì trống."""
+    _fill(db, "70201", "2026-12-10", 12.0, [*range(0, 40), 40, *range(44, 62)])
+    db.execute("UPDATE app.meters SET valid_from = %s WHERE dma_id = %s", (t("2026-12-10 05:30"), DMA_442))
+    _until(db, "2026-12-10 15:20")
+    r = _usual(op_client, "dma_flow", 7)
+    assert r["to"] == "2026-12-10T15:00:00+07:00" and r["step_minutes"] == 60
+    v = next(x for x in r["rows"] if x["id"] == str(DMA_442))["values"][-15:]
+    assert v == [None] * 6 + [12.0] * 4 + [None] + [12.0] * 4
+
+
+def test_against_usual_without_readings(op_client):
+    assert _usual(op_client, "meter_flow", 30) == {"from": None, "to": None, "step_minutes": 240, "rows": []}
