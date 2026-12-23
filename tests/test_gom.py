@@ -8,7 +8,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.db.pool import transaction
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from app.services import gom
 from app.services.gom import gom_company
 from app.services.history import add_history

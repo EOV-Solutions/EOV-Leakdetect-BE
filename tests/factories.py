@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 
 from app.core.security import hash_password
-from app.db.seed_hanoi import COMPANY_ID, DMA_44_GOP
+from tests.catalog import COMPANY_ID, DMA_44_GOP
 from app.services.shared_sql import READING_COLUMNS, READING_UPSERT_SQL
 
 VN = ZoneInfo("Asia/Ho_Chi_Minh")

@@ -34,7 +34,7 @@ from app.db import seed_hanoi  # noqa: E402
 from app.db.migrate import apply_migrations  # noqa: E402
 from app.db.pool import close_pool, open_pool  # noqa: E402
 
-from tests import factories  # noqa: E402
+from tests import catalog, factories  # noqa: E402
 
 get_settings.cache_clear()
 
@@ -85,7 +85,7 @@ def _clean(_database):
         tables = c.execute(_TABLES_SQL).fetchone()["string_agg"]
         c.execute(f"TRUNCATE {tables} RESTART IDENTITY CASCADE")
         with c.transaction():
-            seed_hanoi.seed(c)
+            seed_hanoi.seed(c, dmas=catalog.DMAS, meters=catalog.METERS, links=catalog.LINKS)
     yield
 
 

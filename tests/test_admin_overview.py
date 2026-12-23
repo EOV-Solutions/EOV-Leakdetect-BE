@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.db.pool import transaction
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from app.services.gom import gom_company
 from app.services.notify import notify
 from tests import factories
@@ -35,7 +35,8 @@ ADMIN_CALLS = [
     ("GET", "/users", None), ("POST", "/users", NEW), ("PUT", f"/users/{NOWHERE}", NEW), ("DELETE", f"/users/{NOWHERE}", None),
     ("PUT", f"/users/{NOWHERE}/team", {"team_id": None}), ("GET", "/teams", None), ("POST", "/teams", {"name": "A"}),
     ("PUT", f"/teams/{NOWHERE}", {"name": "A"}), ("DELETE", f"/teams/{NOWHERE}", None),
-    ("GET", "/overview", None), ("GET", "/ai/status", None),
+    ("GET", "/overview", None), ("GET", "/overview/compare", None), ("GET", "/overview/dma-days", None),
+    ("GET", "/ai/status", None),
 ]
 
 
@@ -231,3 +232,84 @@ def test_ai_status_counts_only_read_runs(db, op_client):
     assert datetime.fromisoformat(s["analysed_until"]) == until and s["lag_minutes"] == 90
     assert s["ai_read_seq"] == r["seq"] and s["last_run_status"] == "FAILED" and s["last_run_finished_at"]
     assert datetime.fromisoformat(op_client.get(f"{API}/overview").json()["analysed_until"]) == until
+
+
+# ---------------------------------------------------------------- nhiều DMA, nhiều đồng hồ đặt cạnh nhau
+
+
+def _fill(db, code: str, day: str, q: float, frames=range(96), parameter: str = "flow_fwd"):
+    start = t(f"{day} 00:00")
+    add_points(db, code, parameter, [(start + timedelta(minutes=15 * i + 4), q) for i in frames])
+
+
+def _until(db, at: str):
+    db.execute("UPDATE app.companies SET readings_until = %s WHERE company_id = %s", (t(at), COMPANY_ID))
+
+
+def test_compare_flow_in_minus_out(db, op_client):
+    _fill(db, "70101", "2026-12-10", 30.0)
+    _fill(db, "70201", "2026-12-10", 12.0, range(90))
+    _fill(db, "70101", "2026-12-10", 21.0, parameter="pressure")
+    _until(db, "2026-12-10 23:49")
+    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
+    assert r["from"] == "2026-12-10T00:00:00+07:00" and r["to"] == "2026-12-11T00:00:00+07:00"
+    flow = {d["dma_id"]: d["flow"] for d in r["dmas"]}
+    assert flow[str(DMA_44_GOP)] == [18.0] * 90 + [None] * 6  # đồng hồ ra thiếu số: để trống, không lấy số đồng hồ vào
+    assert flow[str(DMA_442)] == [12.0] * 90 + [None] * 6
+    assert flow[str(DMA_34)] == [None] * 96
+    m = {x["meter_code"]: x for x in r["meters"]}
+    assert [x["meter_code"] for x in r["meters"]] == ["81087", "70101", "70201"]  # theo DMA mà đồng hồ cấp vào
+    assert m["70101"]["pressure"] == [21.0] * 96 and m["70201"]["pressure"] == [None] * 96
+    assert op_client.get(f"{API}/overview/compare", params={"days": 5}).status_code == 422
+
+
+def test_compare_subtracts_reverse_flow(db, op_client):
+    _fill(db, "70201", "2026-12-10", 12.0)
+    _fill(db, "70201", "2026-12-10", 5.0, range(4), parameter="flow_rev")
+    _until(db, "2026-12-10 23:49")
+    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
+    want = [7.0] * 4 + [12.0] * 92
+    assert next(x["flow"] for x in r["meters"] if x["meter_code"] == "70201") == want
+    assert next(d["flow"] for d in r["dmas"] if d["dma_id"] == str(DMA_442)) == want
+
+
+def test_compare_only_while_linked(db, op_client):
+    """Trước khi đồng hồ gắn với DMA thì DMA không có lưu lượng; đồng hồ vẫn có số của nó."""
+    db.execute("UPDATE app.meters SET valid_from = %s WHERE dma_id = %s", (t("2026-12-10 09:00"), DMA_442))
+    _fill(db, "70201", "2026-12-10", 12.0)
+    _until(db, "2026-12-10 23:49")
+    r = op_client.get(f"{API}/overview/compare", params={"days": 1}).json()
+    assert next(d["flow"] for d in r["dmas"] if d["dma_id"] == str(DMA_442)) == [None] * 36 + [12.0] * 60
+    assert next(x["flow"] for x in r["meters"] if x["meter_code"] == "70201") == [12.0] * 96
+
+
+def test_dma_days(db, op_client):
+    for i in range(1, 9):  # 01–08/12, mỗi ngày thêm 1 m³/h
+        _fill(db, "81087", f"2026-12-0{i}", float(i))
+    _fill(db, "81087", "2026-12-09", 20.0, range(87))  # đủ 90%
+    _fill(db, "81087", "2026-12-10", 30.0, range(20))  # tới 05:00
+    _until(db, "2026-12-10 04:49")
+    r = op_client.get(f"{API}/overview/dma-days", params={"days": 9}).json()
+    assert r["day"] == "2026-12-09" and r["night"] == "2026-12-10"
+    d = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_34))
+    assert d["volume"] == [24.0 * i for i in range(1, 9)] + [480.0]
+    assert d["volume_last"] == {"value": 480.0, "before": 120.0}  # trung bình 02–08/12
+    assert d["night"] == [float(i) for i in range(2, 9)] + [20.0, 30.0]
+    empty = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_442))
+    assert empty["volume"] == [None] * 9 and empty["volume_last"] == {"value": None, "before": None}
+
+
+def test_dma_days_not_enough_readings(db, op_client):
+    _fill(db, "81087", "2026-12-08", 5.0)
+    _fill(db, "81087", "2026-12-09", 5.0, range(86))  # dưới 90%
+    _until(db, "2026-12-10 03:00")  # đêm chưa hết: đêm gần nhất vẫn là đêm 09
+    r = op_client.get(f"{API}/overview/dma-days", params={"days": 8}).json()
+    assert r["day"] == r["night"] == "2026-12-09"
+    d = next(x for x in r["dmas"] if x["dma_id"] == str(DMA_34))
+    assert d["volume"] == [None] * 6 + [120.0, None] and d["night"] == [None] * 6 + [5.0, 5.0]
+    assert d["volume_last"] == {"value": None, "before": None}
+
+
+def test_compare_without_readings(op_client):
+    assert op_client.get(f"{API}/overview/compare").json() == {"from": None, "to": None, "dmas": [], "meters": []}
+    assert op_client.get(f"{API}/overview/dma-days").json() == {"day": None, "night": None, "dmas": []}

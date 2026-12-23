@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, timedelta
 
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from app.services.shared_sql import ALERT_FLAGS_EXPR, DMA_STATUS_SQL, last_reading_lateral, sending_expr
 from tests.factories import VN, add_points, ai_run, insert_alert
 

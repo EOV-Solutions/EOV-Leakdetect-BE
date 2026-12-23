@@ -1,10 +1,11 @@
 """Dữ liệu danh mục ban đầu của Hà Nội (Hawacom).
 
-Chốt 21/12 (thay quyết định 5 DMA): tạm quản lý 3 vùng theo 2 đồng hồ tổng GIS đang có:
-  - 34-DMA1 (uuid đội AI), đồng hồ 81087 vào.
-  - DMA 44.2 (uuid đội AI), đồng hồ 70201 vào.
-  - Vùng gộp "DMA 44.1 + 44.3 + 44.4" (uuid mới): 70101 vào, 70201 ra.
-app.meters: 4 dòng (70201 có 2 dòng: vào 44.2, ra vùng gộp). Đồng hồ 70301, 70401 chưa đưa vào. Hình học (ranh vùng, vị trí đồng hồ) đọc từ app/db/seed_data/
+Chốt 22/12 (thay vùng gộp 44.1 + 44.3 + 44.4 ngày 21/12): 5 DMA độc lập, uuid của đội AI.
+  - 34-DMA1: 81087 vào.
+  - DMA 44.1: 70101 vào; 70201, 70301, 70401 ra.
+  - DMA 44.2: 70201 vào. DMA 44.3: 70301 vào. DMA 44.4: 70401 vào.
+  - 44.3, 44.4 tính từ 01/12/2026 09:00: trước đó đồng hồ Đông đo chung cho cả thôn Đoài.
+app.meters: 8 dòng. Vị trí 70301, 70401 lấy từ danh sách thiết bị eKMap (GIS không vẽ). Hình học (ranh vùng, vị trí đồng hồ) đọc từ app/db/seed_data/
 (chép từ GIS Hawacom, chỉ giữ hình học và tên). Chạy lại nhiều lần không sao.
 
     python -m app.db.seed_hanoi                 # danh mục
@@ -43,13 +44,17 @@ COMPANY = {
 
 DMA_34 = UUID("f009ce97-452d-43f2-aef3-2b731d87f745")  # uuid đội AI
 DMA_442 = UUID("87869270-acc5-4b05-9c97-2d2d8ac784d5")  # uuid đội AI
-DMA_44_GOP = UUID("3e548d9a-feb3-46d7-9f5f-dce650fa816d")  # vùng gộp 44.1 + 44.3 + 44.4, uuid mới
+DMA_441 = UUID("0ac3bbb3-a231-44fc-8b20-bc7c695445f3")  # uuid đội AI
+DMA_443 = UUID("6135e24d-cb8c-45f8-8470-538530abb5ca")  # uuid đội AI
+DMA_444 = UUID("3652e898-5fcd-4836-9ea7-bc21534d2977")  # uuid đội AI
 
 # (dma_id, tên hiển thị, các ranh GIS ghép thành vùng)
 DMAS = [
     (DMA_34, "34-DMA1", ["34-DMA1"]),
+    (DMA_441, "DMA 44.1", ["DMA 44.1"]),
     (DMA_442, "DMA 44.2", ["DMA 44.2"]),
-    (DMA_44_GOP, "DMA 44.1 + 44.3 + 44.4", ["DMA 44.1", "DMA 44.3", "DMA 44.4"]),
+    (DMA_443, "DMA 44.3", ["DMA 44.3"]),
+    (DMA_444, "DMA 44.4", ["DMA 44.4"]),
 ]
 
 # meter_code (device_key eKMap) → (tên, _id eKMap)
@@ -57,16 +62,23 @@ METERS = {
     "81087": ("BD75 - Ngõ 75 Yên Phụ", "6780a316ebce5bfc3baa0d1d"),
     "70101": ("Tổng cấp Kim Nỗ", "6780a31febce5bfc3baa0f83"),
     "70201": ("Thôn Thọ Đa - Bắc", "6780a31febce5bfc3baa0f85"),
+    "70301": ("Thôn Đông", "6780a31febce5bfc3baa0f87"),
+    "70401": ("Thôn Đoài", "6780a31febce5bfc3baa0f89"),
 }
 
 FROM_START = datetime(2026, 10, 1, 0, 0, tzinfo=VN)
+FROM_SPLIT = datetime(2026, 12, 1, 9, 0, tzinfo=VN)  # Đoài bắt đầu có đồng hồ đo riêng
 
 # Dòng của app.meters: (meter_code, dma_id, sign, valid_from)
 LINKS = [
     ("81087", DMA_34, 1, FROM_START),
     ("70201", DMA_442, 1, FROM_START),
-    ("70101", DMA_44_GOP, 1, FROM_START),
-    ("70201", DMA_44_GOP, -1, FROM_START),
+    ("70301", DMA_443, 1, FROM_SPLIT),
+    ("70401", DMA_444, 1, FROM_SPLIT),
+    ("70101", DMA_441, 1, FROM_START),
+    ("70201", DMA_441, -1, FROM_START),
+    ("70301", DMA_441, -1, FROM_START),
+    ("70401", DMA_441, -1, FROM_START),
 ]
 
 
@@ -90,8 +102,8 @@ def meter_locations() -> dict[str, dict]:
     return {f["properties"]["logger"]: f["geometry"] for f in _features("hanoi_dong_ho_tong.geojson")}
 
 
-def seed(conn: psycopg.Connection) -> None:
-    """Nạp danh mục Hà Nội. Gọi trong một giao dịch."""
+def seed(conn: psycopg.Connection, *, dmas=DMAS, meters=METERS, links=LINKS) -> None:
+    """Nạp danh mục (mặc định: Hà Nội). Gọi trong một giao dịch."""
     c = COMPANY
     conn.execute(
         """INSERT INTO app.companies (company_id, code, name, ekmap_project_id, ekmap_api_key_env, ekmap_params)
@@ -101,15 +113,15 @@ def seed(conn: psycopg.Connection) -> None:
                ekmap_params = EXCLUDED.ekmap_params, updated_at = now()""",
         (c["company_id"], c["code"], c["name"], c["ekmap_project_id"], c["ekmap_api_key_env"], Jsonb(c["ekmap_params"])),
     )
-    for dma_id, name, parts in DMAS:
+    for dma_id, name, parts in dmas:
         conn.execute(
             """INSERT INTO app.dmas (dma_id, company_id, name, boundary) VALUES (%s, %s, %s, %s)
                ON CONFLICT (dma_id) DO UPDATE SET name = EXCLUDED.name, boundary = EXCLUDED.boundary, updated_at = now()""",
             (dma_id, COMPANY_ID, name, Jsonb(boundary_of(parts))),
         )
     locations = meter_locations()
-    for code, dma_id, sign, valid_from in LINKS:
-        name, dev = METERS[code]
+    for code, dma_id, sign, valid_from in links:
+        name, dev = meters[code]
         loc = locations.get(code)
         conn.execute(
             """INSERT INTO app.meters (company_id, meter_code, ekmap_device_id, name, location, dma_id, sign, valid_from)
@@ -119,7 +131,7 @@ def seed(conn: psycopg.Connection) -> None:
             {"c": COMPANY_ID, "m": code, "dev": dev, "n": name, "loc": Jsonb(loc) if loc else None,
              "d": dma_id, "s": sign, "f": valid_from},
         )
-    for code, (name, dev) in METERS.items():
+    for code, (name, dev) in meters.items():
         loc = locations.get(code)
         conn.execute(
             """UPDATE app.meters SET name = %s, location = %s,

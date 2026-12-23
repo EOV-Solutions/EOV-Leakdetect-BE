@@ -1,10 +1,13 @@
-"""Tổng quan và tình trạng phân tích: GET /overview, GET /ai/status. Đặc tả: API.md mục 8."""
+"""Tổng quan và tình trạng phân tích: GET /overview[/compare|/dma-days], GET /ai/status. Đặc tả: API.md mục 8."""
+
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import Principal, require_operator
 from app.core.config import TZ
 from app.db.pool import fetch_all, fetch_one
+from app.services.network import compare_series, dma_days
 from app.services.shared_sql import DMA_STATUS_SQL, LINK_CURRENT, OVERDUE_EXPR, last_reading_lateral, sending_expr
 
 router = APIRouter(tags=["overview"])
@@ -76,6 +79,16 @@ def get_overview(months: int = Query(6, ge=1, le=24), p: Principal = Depends(req
         "by_month": fetch_all(_BY_MONTH, q),
         "analysed_until": fetch_one(_ANALYSED, q)["at"],
     }
+
+
+@router.get("/overview/compare")
+def get_compare(days: Literal["1", "7", "30"] = "7", p: Principal = Depends(require_operator)) -> dict:
+    return compare_series(p.company_id, int(days))
+
+
+@router.get("/overview/dma-days")
+def get_dma_days(days: int = Query(14, ge=8, le=60), p: Principal = Depends(require_operator)) -> dict:
+    return dma_days(p.company_id, days)
 
 
 @router.get("/ai/status")

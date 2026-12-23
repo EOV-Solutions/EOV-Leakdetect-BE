@@ -2,8 +2,8 @@
 
 Mỗi INGEST_INTERVAL_SECONDS (5 phút), 24/7:
   1. Việc nền 1: lấy số đo eKMap (jobs.ingest.run_all).
-  2. Có số mới vào DB, hoặc số đã có mà AI chưa nhận lời báo → báo AI (integrations.ai_notify.notify_new_data).
-  3. Việc nền 2 (phần đọc): đọc kết quả AI còn sót và gom (jobs.ai_catchup.run_all).
+  2. Đọc kết quả AI còn sót và gom (jobs.ai_catchup.run_all).
+  3. Việc nền 2: từng khung 15 phút AI chưa phân tích → báo AI, chờ xong, gom, sang khung sau (jobs.ai_sync.run_all).
   4. Đánh dấu, báo cảnh báo quá hạn (jobs.overdue.run_once).
 AI_SYNC_ENABLED=false thì bỏ bước 2, 3. Mỗi ngày một lần: đối chiếu danh sách đồng hồ với eKMap (jobs.catalog_sync.run_all).
 
@@ -18,8 +18,7 @@ import time
 
 from app.core.config import get_settings
 from app.db.pool import close_pool, connect, open_pool
-from app.integrations import ai_notify
-from app.jobs import ai_catchup, catalog_sync, ingest, overdue
+from app.jobs import ai_catchup, ai_sync, catalog_sync, ingest, overdue
 
 log = logging.getLogger("worker")
 
@@ -39,21 +38,12 @@ def _safe(name: str, fn, *args):
     return None
 
 
-def _notify_ai(company_id, data_until) -> None:
-    try:
-        ai_notify.notify_new_data(company_id, data_until)
-    except ai_notify.AiNotifyError as e:  # mốc đã báo giữ nguyên: vòng sau báo lại
-        log.error("Chưa báo được AI cho công ty %s: %s", company_id, e)
-
-
 def run_cycle() -> None:
     """Một vòng việc nền."""
-    due = dict(_safe("lấy số đo", ingest.run_all) or [])
+    incomplete = _safe("lấy số đo", ingest.run_all) or set()
     if get_settings().AI_SYNC_ENABLED:
-        due |= dict(_safe("tìm số chưa báo AI", ingest.pending_ai) or [])
-        for company_id, data_until in due.items():
-            _safe("báo AI", _notify_ai, company_id, data_until)
         _safe("đọc kết quả AI", ai_catchup.run_all)
+        _safe("báo AI", ai_sync.run_all, _stop, incomplete)
     _safe("quá hạn", overdue.run_once)
 
 
@@ -63,8 +53,10 @@ def main() -> None:
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
     s = get_settings()
-    if not s.AI_SYNC_ENABLED:
-        log.warning("AI_SYNC_ENABLED=false: chỉ lấy số đo, không báo AI, không gom kết quả AI")
+    if s.AI_SYNC_ENABLED:
+        log.info("AI_SYNC_ENABLED=true: đang BẬT báo AI và gom kết quả AI")
+    else:
+        log.warning("AI_SYNC_ENABLED=false: đang TẮT báo AI và gom, chỉ lấy số đo")
     signal.signal(signal.SIGTERM, lambda *_: _stop.set())
     signal.signal(signal.SIGINT, lambda *_: _stop.set())
     open_pool(wait=True)

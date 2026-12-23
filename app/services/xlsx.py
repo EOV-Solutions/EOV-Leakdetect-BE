@@ -32,7 +32,7 @@ _STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
 <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs>
+<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="2" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
 </styleSheet>"""
 
 
@@ -52,7 +52,9 @@ def _cell(ref: str, v: object) -> str:
         return f'<c r="{ref}" s="1"><v>{(v - _EPOCH).total_seconds() / 86400:.10f}</v></c>'
     if isinstance(v, bool):
         v = str(v)
-    if isinstance(v, int | float):
+    if isinstance(v, float):  # hiện 2 chữ số thập phân (0,00), trong ô vẫn là số gốc
+        return f'<c r="{ref}" s="3"><v>{v!r}</v></c>'
+    if isinstance(v, int):
         return f'<c r="{ref}"><v>{v!r}</v></c>'
     return f'<c r="{ref}" t="inlineStr"><is><t>{escape(str(v))}</t></is></c>'
 

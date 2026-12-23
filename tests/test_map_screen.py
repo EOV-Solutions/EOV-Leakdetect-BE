@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta
 
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from tests.factories import VN, add_points, ai_run, ev, insert_alert, t
 
 API = "/v1/leakdetect"
@@ -106,6 +106,15 @@ def test_meters_list_shape_links_and_last_values(db, op_client):
     assert all(lk["valid_from"] == "2026-10-01T00:00:00+07:00" and lk["valid_to"] is None for lk in m["links"])
     other = next(x for x in rows if x["meter_code"] == "81087")
     assert other["sending"] == "no_data" and other["last_q"] is None and other["last_q_at"] is None and other["last_reading_at"] is None
+
+
+def test_recent_anomaly_ignores_pressure(db, op_client):
+    run = ai_run(db)
+    for quantity, expected in (("pressure", False), ("flow", True)):
+        db.execute("""INSERT INTO ai.series (company_id, meter_code, quantity, grain, ts, value, is_anomaly, run_id)
+                      VALUES (%s, '70201', %s, '15m', now() - interval '1 hour', 1, true, %s)""",
+                   (COMPANY_ID, quantity, run["run_id"]))
+        assert _get(op_client, "/meters/70201").json()["has_recent_anomaly"] is expected
 
 
 def test_meters_filter_by_dma_and_detail(op_client):
@@ -271,11 +280,12 @@ def test_series_uses_ai_when_present(db, op_client):
                                          fixed_upper, is_anomaly, run_id)
                   VALUES (%s, '70101', 'flow', '15m', %s, 50, 40, 30, 45, 80, true, %s)""",
                (COMPANY_ID, t("2026-12-16 01:00"), run["run_id"]))
-    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 01:15"), 10.0)])
+    add_points(db, "70101", "flow_fwd", [(t("2026-12-16 01:00"), 99.0), (t("2026-12-16 01:15"), 10.0)])
     s = _series(op_client, meter_code="70101", grain="15m",
                 **{"from": "2026-12-16T00:00:00+07:00", "to": "2026-12-16T02:00:00+07:00"}).json()
     assert s["source"] == "ai" and s["fixed_upper"] == 80.0
-    assert [(p["value"], p["normal"], p["is_anomaly"]) for p in s["points"]] == [(50.0, 40.0, True)]
+    # Khung AI không có dòng mà có số đo: vẫn trả số đo, không có mức bình thường.
+    assert [(p["value"], p["normal"], p["is_anomaly"]) for p in s["points"]] == [(50.0, 40.0, True), (10.0, None, False)]
 
 
 def test_series_single_meter_dma_reads_meter_ai_series(db, op_client):

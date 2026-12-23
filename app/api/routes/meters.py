@@ -38,7 +38,7 @@ SELECT c.meter_code, h.name, h.monitored,
        lr.at AS last_reading_at, {sending_expr("lr.at")} AS sending,
        lq.v AS last_q, lq.at AS last_q_at, lqr.v AS last_q_rev, lp.v AS last_p, fr.at AS first_reading_at, lk.links,
        EXISTS (SELECT 1 FROM ai.series s
-               WHERE s.company_id = c.company_id AND s.meter_code = c.meter_code
+               WHERE s.company_id = c.company_id AND s.meter_code = c.meter_code AND s.quantity = 'flow'
                  AND s.is_anomaly AND s.ts >= now() - interval '48 hours') AS has_recent_anomaly
 FROM codes c
 CROSS JOIN LATERAL (

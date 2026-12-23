@@ -54,6 +54,20 @@ def test_empty_and_errors(op_client, monkeypatch):
     assert r.status_code == 200 and r.json() == []
 
 
+def test_pressure_is_separate_and_meter_only(db, op_client):
+    """Một khung có hai dòng (lưu lượng, áp lực): mỗi lần đọc chỉ ra một; vùng không có áp lực."""
+    _add(db, "2026-12-16 01:00+07", "2026-12-16 05:00+07")
+    _add(db, "2026-12-16 01:00+07", "2026-12-16 05:00+07", quantity="pressure", value=21.4, status="NORMAL")
+    q = {"meter_code": "70201", "date": "2026-12-16"}
+    assert [r["value"] for r in op_client.get(URL, params=q).json()] == [11.1]
+    assert [r["value"] for r in op_client.get(URL, params=q | {"quantity": "pressure"}).json()] == [21.4]
+    dma = {"dma_id": D442, "quantity": "pressure"}
+    assert op_client.get(URL, params=dma | {"date": "2026-12-16"}).status_code == 422
+    r = op_client.get("/v1/leakdetect/series", params=dma | {
+        "grain": "15m", "from": "2026-12-16T00:00:00+07:00", "to": "2026-12-17T00:00:00+07:00"})
+    assert r.status_code == 422
+
+
 @pytest.mark.parametrize("bad", ["16/12/2026", ""])
 def test_bad_date(op_client, bad):
     assert op_client.get(URL, params={"meter_code": "70201", "date": bad}).status_code == 422

@@ -3,13 +3,14 @@
 eKMap thay bằng hàm giả CHỈ trong test này (không gọi mạng); mã chạy thật luôn gọi eKMap thật.
 """
 
+import logging
 from datetime import datetime, timedelta
 
 import pytest
 
 from app.db.seed_hanoi import COMPANY_ID
 from app.integrations import ekmap
-from app.jobs import ingest
+from app.jobs import ai_sync, ingest
 from tests.factories import VN, add_points, t
 
 DEV_81087 = "6780a316ebce5bfc3baa0d1d"
@@ -60,12 +61,10 @@ def test_fills_gap_from_last_point(db, fake):
         (DEV_81087, "Flow 1"): [(t("2026-12-17 01:00"), 5.0)] + [(a, 6.0) for a in gap],
         (DEV_81087, "Pressure 1"): [(a, 2.5) for a in gap],
     }
-    until = ingest.run_company(_company(db), now=NOW)
+    assert ingest.run_company(_company(db), now=NOW) is True
     rows = _rows(db, "81087")
     assert [(r["measured_at"], r["flow_fwd"], r["pressure"]) for r in rows] == [
         (t("2026-12-17 01:00"), 5.0, 2.0)] + [(a, 6.0, 2.5) for a in gap]
-    # Mốc gửi AI: đầu khung 15 phút của điểm mới nhất (02:00), khung đó đã kết thúc.
-    assert until == t("2026-12-17 02:00")
     assert _company(db)["readings_until"] == t("2026-12-17 02:00")
     m = db.execute("SELECT DISTINCT last_reading_at FROM app.meters WHERE meter_code = '81087'").fetchall()
     assert [x["last_reading_at"] for x in m] == [t("2026-12-17 02:00")]
@@ -95,17 +94,60 @@ def test_old_last_point_starts_at_ekmap_limit_and_is_chunked(db, fake):
     assert all(a[1] == b[0] for a, b in zip(calls, calls[1:], strict=False))
 
 
-def test_nothing_new_returns_none(db, fake):
+def test_marks_follow_readings_in_db(db, fake, caplog):
+    """Số bị xoá: lấy bù lại đủ, mốc trở về; eKMap không còn số thì mốc ở đúng chỗ số đang có."""
+    caplog.set_level(logging.INFO)
+    pts = [(t("2026-12-15 23:56") + timedelta(minutes=15 * k), 5.0) for k in range(9)]
+    fake.data = {(DEV_81087, "Flow 1"): pts}
+    add_points(db, "81087", "flow_fwd", pts[:1])
+    db.execute("UPDATE app.companies SET readings_until = %s", (pts[-1][0],))
+    ingest.run_company(_company(db), now=NOW)
+    assert [r["measured_at"] for r in _rows(db, "81087")] == [a for a, _ in pts]
+    assert _company(db)["readings_until"] == pts[-1][0]
+    assert "chỉ còn tới 15/12 23:56 (trước đây tới 16/12 01:56), lấy bù từ eKMap" in caplog.text
+    assert "81087: số trong DB tới 15/12 23:56, lấy thêm 8 điểm từ eKMap, nay tới 16/12 01:56" in caplog.text
+    assert "khoa-thu" not in caplog.text
+
+    db.execute("DELETE FROM app.bulk_meter_scada WHERE measured_at > %s", (pts[2][0],))
+    fake.data = {}
+    ingest.run_company(_company(db), now=NOW)
+    assert _company(db)["readings_until"] == pts[2][0]
+    m = db.execute("SELECT DISTINCT last_reading_at FROM app.meters WHERE meter_code = '81087'").fetchall()
+    assert [x["last_reading_at"] for x in m] == [pts[2][0]]
+
+
+def test_failed_meter_is_asked_again_once(db, fake, monkeypatch, caplog):
+    """eKMap lỗi thoáng qua ở một đồng hồ: gọi lại trong cùng vòng, sau khi lấy xong các đồng hồ khác."""
+    fake.data = {(DEV_81087, "Flow 1"): [(t("2026-12-20 09:00"), 5.0)]}
+    broken = {(DEV_81087, "Flow 1")}
+
+    def flaky(client, **kw):
+        k = (kw["device_id"], kw["parameter_key"])
+        if k in broken:
+            broken.discard(k)
+            raise ekmap.EkmapError("eKMap không trả lời (ReadTimeout)")
+        return fake(client, **kw)
+
+    monkeypatch.setattr(ekmap, "history", flaky)
+    assert ingest.run_all() == set()
+    assert [r["flow_fwd"] for r in _rows(db, "81087")] == [5.0]
+    assert "chưa lấy đủ số của 81087, gọi lại một lần" in caplog.text and "vẫn lỗi" not in caplog.text
+
+
+def test_nothing_new(db, fake):
     add_points(db, "81087", "flow_fwd", [(t("2026-12-17 01:00"), 5.0)])
     fake.data = {(DEV_81087, "Flow 1"): [(t("2026-12-17 01:00"), 5.0)]}
-    assert ingest.run_company(_company(db), now=NOW) is None
-    assert _company(db)["readings_until"] is None
+    assert ingest.run_company(_company(db), now=NOW) is True
+    assert _company(db)["readings_until"] == t("2026-12-17 01:00")
 
 
-def test_one_parameter_failing_does_not_stop_others(db, fake):
+def test_one_parameter_failing_does_not_stop_others(db, fake, caplog):
     fake.fail = {(DEV_81087, "Flow 1")}
     fake.data = {(DEV_81087, "Pressure 1"): [(t("2026-12-20 09:00"), 2.5)]}
-    assert ingest.run_company(_company(db), now=NOW) == t("2026-12-20 09:00")
+    assert ingest.run_company(_company(db), now=NOW) is False  # lấy chưa đủ
+    assert [k for d, k, *_ in fake.calls if d == DEV_81087].count("Flow 1") == 2 and "đã gọi lại vẫn lỗi" in caplog.text
+    assert ingest.run_all() == {COMPANY_ID}
+    assert _company(db)["readings_until"] == t("2026-12-20 09:00")
     assert [(r["flow_fwd"], r["pressure"]) for r in _rows(db, "81087")] == [(None, 2.5)]
 
 
@@ -118,14 +160,14 @@ def test_does_not_overwrite_existing_values(db, fake):
 
 def test_missing_key_skips_company(db, fake, monkeypatch):
     monkeypatch.delenv("EKMAP_KEY_HANOI")
-    assert ingest.run_company(_company(db), now=NOW) is None
+    assert ingest.run_company(_company(db), now=NOW) is False
     assert fake.calls == []
 
 
 def test_data_until_waits_for_frame_end():
     last = datetime(2026, 12, 17, 0, 56, 40, tzinfo=VN)
-    assert ingest.data_until_of(last, datetime(2026, 12, 17, 1, 5, tzinfo=VN)) == datetime(2026, 12, 17, 0, 45, tzinfo=VN)
-    assert ingest.data_until_of(last, datetime(2026, 12, 17, 0, 58, tzinfo=VN)) == datetime(2026, 12, 17, 0, 30, tzinfo=VN)
+    assert ai_sync.data_until_of(last, datetime(2026, 12, 17, 1, 5, tzinfo=VN)) == datetime(2026, 12, 17, 0, 45, tzinfo=VN)
+    assert ai_sync.data_until_of(last, datetime(2026, 12, 17, 0, 58, tzinfo=VN)) == datetime(2026, 12, 17, 0, 30, tzinfo=VN)
 
 
 def test_ekmap_time_parsing():

@@ -47,6 +47,8 @@ def run_finished(body: RunFinishedIn, tasks: BackgroundTasks) -> dict:
         raise AppError(404, "company_not_found")
     log.info("AI xong lần chạy %s (seq %s, %s) của %s, số đo tới %s", body.run_id, body.seq, body.status,
              body.company_id, body.data_until.isoformat())
-    if body.status != "FAILED" and get_settings().AI_SYNC_ENABLED:
+    if not get_settings().AI_SYNC_ENABLED:
+        log.warning("AI_SYNC_ENABLED=false: đã nhận tin lần chạy %s nhưng không gom", body.run_id)
+    elif body.status != "FAILED":
         tasks.add_task(_gom, body.company_id)
     return {"received": True}

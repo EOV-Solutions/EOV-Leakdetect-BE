@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from app.core.config import get_settings
-from app.db.seed_hanoi import DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import DMA_34, DMA_44_GOP, DMA_442
 from app.services import photos
 from tests.factories import ev, insert_alert, login, make_company, make_team, make_user, t
 

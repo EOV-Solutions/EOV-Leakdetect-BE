@@ -97,7 +97,8 @@ def test_update_company_ekmap_and_null_checks(sys_client):
     assert sys_client.patch(f"{S}/companies/{COMPANY_ID}", json={"ekmap_api_key_env": "chu-thuong"}).status_code == 422
 
 
-def test_create_company_and_code_taken(sys_client):
+def test_create_company_and_code_taken(sys_client, monkeypatch):
+    monkeypatch.delenv("EKMAP_KEY_HUE", raising=False)  # máy chạy test có thể đã có khoá này trong .env
     r = sys_client.post(f"{S}/companies", json={"code": "hue", "name": "Cty Huế", "ekmap_api_key_env": "EKMAP_KEY_HUE"})
     assert r.status_code == 201
     c = r.json()

@@ -1,6 +1,7 @@
 """Chuỗi để vẽ biểu đồ: GET /series. Đặc tả: API.md mục 3.
 
-Có dòng trong ai.series (của AI) thì trả nguyên (`source` = "ai"). Chưa có thì tính tạm từ số đo gốc
+Có dòng trong ai.series (của AI) thì trả nguyên (`source` = "ai"); chuỗi 15 phút: khung nào AI không có dòng mà
+có số đo thì thêm số đo đó (chỉ cột `value`), để không mất số nào. Chưa có dòng nào thì tính tạm từ số đo gốc
 (`source` = "readings"), chỉ cột `value`; normal/lower/upper/ref_normal trống, is_anomaly = false:
   - 15m: trung bình các điểm trong khung 15 phút.
   - night: trung vị các khung 15 phút từ 01:00 tới 05:00 của mỗi ngày (ts = 00:00 ngày đó).
@@ -99,10 +100,8 @@ def _from_readings(params: dict, meter_code: str | None, quantity: str, grain: s
     col = COLUMN[quantity]
     if meter_code:
         base = _METER_15M.format(frame=FRAME, col=col)
-    elif quantity == "flow":
-        base = _DMA_15M.format(frame=FRAME, col=col)
     else:
-        return []  # áp lực của vùng: không cộng trừ được
+        base = _DMA_15M.format(frame=FRAME, col=col)
     sql = _NIGHT.format(base=base) if grain == "night" else base
     rows = fetch_all(f"SELECT * FROM ({sql}) x ORDER BY ts", params)
     return [_blank(r["ts"], r["value"]) for r in rows]
@@ -133,10 +132,13 @@ def _rebin(points: list[dict], step: str, leaks: set[str] = frozenset()) -> list
     return out
 
 
-def resolve_target(p: Principal, meter_code: str | None, dma_id: UUID | None) -> tuple[str, str | None]:
+def resolve_target(
+    p: Principal, meter_code: str | None, dma_id: UUID | None, quantity: str = "flow"
+) -> tuple[str, str | None]:
     """Kiểm quyền xem đồng hồ hoặc vùng; trả điều kiện tìm trong bảng của AI và meter_code để truyền kèm.
-    AI lưu kết quả của DMA một đồng hồ theo meter_code, từ hai đồng hồ theo dma_id (tài liệu AI 22/12, mục 3.1)."""
-    if (meter_code is None) == (dma_id is None):
+    AI lưu kết quả của DMA một đồng hồ theo meter_code, từ hai đồng hồ theo dma_id (tài liệu AI 22/12, mục 3.1).
+    Áp lực chỉ có theo đồng hồ, không cộng trừ thành áp lực của vùng được."""
+    if (meter_code is None) == (dma_id is None) or (dma_id and quantity == "pressure"):
         raise AppError(422, "invalid_input")
     if meter_code:
         require_meter(p, meter_code)
@@ -171,7 +173,7 @@ def get_series(
         start = start.replace(hour=0, minute=0, second=0, microsecond=0)
     params = {"cid": p.company_id, "code": meter_code, "dma": dma_id, "q": quantity, "g": grain, "f": start, "t": end}
 
-    ai_target, code = resolve_target(p, meter_code, dma_id)
+    ai_target, code = resolve_target(p, meter_code, dma_id, quantity)
     params["code"] = code
     if meter_code:
         span_target = f"""(%(code)s = ANY(o.meter_codes) OR o.dma_ids && ARRAY(
@@ -182,7 +184,7 @@ def get_series(
 
     ai_rows = fetch_all(_AI.format(target=ai_target), params)
     if ai_rows and ai_target.startswith("meter_code"):
-        # Chuỗi một đồng hồ: dải dưới, ngưỡng dưới có thể âm; lưu lượng không âm nên cắt ở 0 khi hiển thị.
+        # Chuỗi một đồng hồ: dải dưới, ngưỡng dưới có thể âm; lưu lượng, áp lực không âm nên cắt ở 0 khi hiển thị.
         for r in ai_rows:
             for k in ("lower", "fixed_lower"):
                 if r[k] is not None and r[k] < 0:
@@ -191,6 +193,10 @@ def get_series(
         source = "ai"
         points = [{k: r[k] for k in ("ts", "value", "normal", "lower", "upper", "ref_normal", "is_anomaly",
                                      "event_code", "enough_data", "fixed_lower", "fixed_upper")} for r in ai_rows]
+        if grain == "15m":
+            have = {pt["ts"] for pt in points}
+            extra = [pt for pt in _from_readings(params, meter_code, quantity, grain) if pt["ts"] not in have]
+            points = sorted(points + extra, key=lambda pt: pt["ts"])
         fixed_lower = next((r["fixed_lower"] for r in reversed(ai_rows) if r["fixed_lower"] is not None), None)
         fixed_upper = next((r["fixed_upper"] for r in reversed(ai_rows) if r["fixed_upper"] is not None), None)
     else:

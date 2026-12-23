@@ -7,7 +7,7 @@ from datetime import timedelta
 
 import pytest
 
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from tests.factories import add_points, ev, insert_alert, t
 
 VIEW_COLUMNS = {
@@ -61,7 +61,7 @@ def test_ai_reader_can_only_select_four_views(db):
         assert not db.execute("SELECT has_table_privilege('ai_reader', %s, 'SELECT') ok", (tbl,)).fetchone()["ok"]
 
 
-def test_seed_hanoi_three_zones_with_geometry(db):
+def test_seed_zones_with_geometry(db):
     dmas = {r["dma_id"]: r for r in db.execute("SELECT * FROM app.dmas").fetchall()}
     assert {k: v["name"] for k, v in dmas.items()} == {
         DMA_34: "34-DMA1", DMA_442: "DMA 44.2", DMA_44_GOP: "DMA 44.1 + 44.3 + 44.4"}
@@ -87,13 +87,25 @@ def test_seed_hanoi_three_zones_with_geometry(db):
     assert all(r["company_id"] == COMPANY_ID for r in db.execute("SELECT company_id FROM app.v_ai_meter_dma").fetchall())
 
 
-def test_seed_is_rerunnable(db):
-    from app.db import seed_hanoi
+def test_seed_hanoi_five_dmas_and_rerunnable(db):
+    """Danh mục thật của Hà Nội: 5 DMA, 8 dòng gắn; chạy lại không nhân đôi."""
+    from app.db import seed_hanoi as sh
 
-    with db.transaction():
-        seed_hanoi.seed(db)
-    assert db.execute("SELECT count(*) n FROM app.meters").fetchone()["n"] == 4
-    assert db.execute("SELECT count(*) n FROM app.dmas").fetchone()["n"] == 3
+    db.execute("DELETE FROM app.meters")
+    db.execute("DELETE FROM app.dmas")
+    for _ in range(2):
+        with db.transaction():
+            sh.seed(db)
+    dmas = db.execute("SELECT dma_id, name, boundary FROM app.dmas ORDER BY name").fetchall()
+    assert [d["name"] for d in dmas] == ["34-DMA1", "DMA 44.1", "DMA 44.2", "DMA 44.3", "DMA 44.4"]
+    assert all(d["boundary"]["type"] == "Polygon" for d in dmas)
+    rows = db.execute("SELECT meter_code, dma_id, sign, valid_from, ekmap_device_id, location FROM app.meters").fetchall()
+    start, split = t("2026-10-01 00:00"), t("2026-12-01 09:00")
+    assert len(rows) == 8 and all(r["ekmap_device_id"] and r["location"] for r in rows)
+    assert {(r["meter_code"], r["dma_id"], r["sign"], r["valid_from"]) for r in rows} == {
+        ("81087", sh.DMA_34, 1, start), ("70101", sh.DMA_441, 1, start), ("70201", sh.DMA_441, -1, start),
+        ("70301", sh.DMA_441, -1, start), ("70401", sh.DMA_441, -1, start), ("70201", sh.DMA_442, 1, start),
+        ("70301", sh.DMA_443, 1, split), ("70401", sh.DMA_444, 1, split)}
 
 
 def test_geometry_type_checked(db):

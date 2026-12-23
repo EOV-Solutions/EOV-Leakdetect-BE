@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from psycopg.types.json import Jsonb
 
-from app.db.seed_hanoi import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
+from tests.catalog import COMPANY_ID, DMA_34, DMA_44_GOP, DMA_442
 from tests.factories import VN, ev, insert_alert, login, make_company, make_team, make_user, t
 
 API = "/v1/leakdetect"

@@ -1,7 +1,8 @@
 """Việc nền 1: lấy số đo từ eKMap (5 phút một lần, 24/7).
 
 Mỗi (đồng hồ, thông số) lấy tiếp từ điểm cuối đã có trong DB tới hiện tại, nên đồng hồ ngừng gửi rồi gửi
-lại thì đoạn thiếu cũng được lấy về (nếu eKMap còn giữ: eKMap chỉ giữ khoảng 60 ngày).
+lại, hay số trong DB bị xoá từ một mốc tới hết, thì đoạn thiếu cũng được lấy về (nếu eKMap còn giữ: eKMap chỉ
+giữ khoảng 60 ngày). Xoá một đoạn ở giữa thì không tự lấy lại.
 """
 
 import logging
@@ -19,10 +20,10 @@ log = logging.getLogger("worker.ingest")
 
 EKMAP_KEEP_DAYS = 60  # eKMap /history chỉ giữ chừng này ngày: mốc cũ hơn thì lấy từ đây
 FUTURE_SLACK = timedelta(minutes=10)  # điểm có giờ quá hiện tại chừng này thì bỏ (đồng hồ lệch giờ)
-FRAME = timedelta(minutes=15)
 
 _COMPANIES = """
-SELECT company_id, code, ekmap_base_url, ekmap_project_id, ekmap_api_key_env, ekmap_params, ekmap_time_is_local
+SELECT company_id, code, ekmap_base_url, ekmap_project_id, ekmap_api_key_env, ekmap_params, ekmap_time_is_local,
+       readings_until
 FROM app.companies
 WHERE is_active AND ekmap_project_id IS NOT NULL AND ekmap_api_key_env IS NOT NULL
 ORDER BY code
@@ -46,39 +47,55 @@ def _watermark_sql(col: str) -> str:
     )
 
 
-def data_until_of(last_at: datetime, now: datetime) -> datetime:
-    """Đầu khung 15 phút gần nhất đã kết thúc và đã có số (mốc gửi AI)."""
-    epoch = datetime(2000, 1, 1, tzinfo=last_at.tzinfo)
-    last = epoch + ((last_at - epoch) // FRAME) * FRAME
-    done = epoch + ((now - epoch) // FRAME) * FRAME - FRAME
-    return min(last, done)
+# Điểm đo mới nhất đang có trong DB, của các đồng hồ đang theo dõi (theo khoá chính, không quét bảng).
+_READINGS_UNTIL = """
+SELECT max(b.at) AS at
+FROM (SELECT DISTINCT meter_code FROM app.meters WHERE company_id = %(cid)s AND is_active AND monitored) m
+CROSS JOIN LATERAL (SELECT max(measured_at) AS at FROM app.bulk_meter_scada
+                    WHERE company_id = %(cid)s AND meter_code = m.meter_code) b
+"""
 
 
-def pending_ai() -> list[tuple[UUID, datetime]]:
-    """Công ty có số đo đi trước mốc đã báo AI: [(company_id, data_until)].
-
-    Gồm lần báo trước chưa được, và khung lúc lấy số chưa kết thúc nay đã kết thúc (vòng này không có số mới)."""
-    now = datetime.now(ekmap.VN)
-    out = []
-    for c in fetch_all("""SELECT company_id, readings_until, ai_notified_until FROM app.companies
-                          WHERE is_active AND readings_until IS NOT NULL ORDER BY code"""):
-        until = data_until_of(c["readings_until"].astimezone(ekmap.VN), now)
-        if c["ai_notified_until"] is None or until > c["ai_notified_until"]:
-            out.append((c["company_id"], until))
-    return out
+def readings_until(company_id: UUID) -> datetime | None:
+    """Số đo đang có tới đâu, đọc thẳng từ số đo nên số bị xoá thì mốc cũng lùi."""
+    return fetch_all(_READINGS_UNTIL, {"cid": company_id})[0]["at"]
 
 
-def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: datetime) -> datetime | None:
-    """Lấy số một đồng hồ, mọi thông số. Trả thời điểm mới nhất vừa ghi (None = không có điểm mới)."""
+def _save_marks(company_id: UUID) -> None:
+    """companies.readings_until, meters.last_reading_at theo đúng số đang có trong DB."""
+    with transaction() as conn:
+        conn.execute(
+            f"""UPDATE app.companies c SET readings_until = r.at, updated_at = now() FROM ({_READINGS_UNTIL}) r
+                WHERE c.company_id = %(cid)s AND c.readings_until IS DISTINCT FROM r.at""",
+            {"cid": company_id},
+        )
+        conn.execute(
+            """UPDATE app.meters m SET last_reading_at = r.at, updated_at = now()
+               FROM (SELECT x.meter_code, (SELECT max(measured_at) FROM app.bulk_meter_scada b
+                                           WHERE b.company_id = %(cid)s AND b.meter_code = x.meter_code) AS at
+                     FROM (SELECT DISTINCT meter_code FROM app.meters WHERE company_id = %(cid)s) x) r
+               WHERE m.company_id = %(cid)s AND m.meter_code = r.meter_code AND m.last_reading_at IS DISTINCT FROM r.at""",
+            {"cid": company_id},
+        )
+
+
+def hm(at: datetime | None) -> str:
+    return f"{at.astimezone(ekmap.VN):%d/%m %H:%M}" if at else "(chưa có)"
+
+
+def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: datetime) -> bool:
+    """Lấy số một đồng hồ, mọi thông số. Trả False nếu có thông số eKMap trả lỗi (lấy chưa đủ)."""
     s = get_settings()
     params: dict = c["ekmap_params"] or {}
     floor = now - timedelta(days=EKMAP_KEEP_DAYS)
     rows: dict[datetime, dict] = {}
+    ok, last = True, None  # last: điểm cuối đang có của đồng hồ
     for col in READING_COLUMNS:
         p = params.get(col)
         if not p or not p.get("key"):
             continue
         wm = fetch_all(_watermark_sql(col), {"cid": c["company_id"], "code": meter["meter_code"]})[0]["at"]
+        last = max(filter(None, (last, wm)), default=None)
         start = max(wm or now - timedelta(days=s.INGEST_BACKFILL_DAYS), floor)
         factor = float(p.get("factor") or 1)
         while start < now:
@@ -97,6 +114,7 @@ def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: dat
                 )
             except ekmap.EkmapError as e:
                 log.warning("%s %s %s: %s", c["code"], meter["meter_code"], col, e)
+                ok = False
                 break  # thông số này để vòng sau; mốc chưa đổi nên không mất gì
             for at, v in pts:
                 if at > now + FUTURE_SLACK or (wm is not None and at < wm):
@@ -104,67 +122,64 @@ def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: dat
                 rows.setdefault(at, {})[col] = v * factor
             start = end
 
-    if not rows:
-        return None
-    newest = None
-    with transaction() as conn:
-        for at in sorted(rows):
-            row = {k: None for k in READING_COLUMNS} | rows[at]
-            row |= {"company_id": c["company_id"], "meter_code": meter["meter_code"], "measured_at": at,
-                    "received_at": None}
-            if conn.execute(READING_UPSERT_SQL, row).rowcount:
-                newest = at
-        if newest is not None:
-            conn.execute(
-                """UPDATE app.meters SET last_reading_at = greatest(last_reading_at, %(at)s), updated_at = now()
-                   WHERE company_id = %(cid)s AND meter_code = %(code)s""",
-                {"at": max(rows), "cid": c["company_id"], "code": meter["meter_code"]},
-            )
-    return newest
+    n = 0
+    if rows:
+        with transaction() as conn:
+            for at in sorted(rows):
+                row = {k: None for k in READING_COLUMNS} | rows[at]
+                row |= {"company_id": c["company_id"], "meter_code": meter["meter_code"], "measured_at": at,
+                        "received_at": None}
+                n += conn.execute(READING_UPSERT_SQL, row).rowcount
+    if n:
+        log.info("%s %s: số trong DB tới %s, lấy thêm %s điểm từ eKMap, nay tới %s", c["code"], meter["meter_code"],
+                 hm(last), n, hm(max(rows)))
+    return ok
 
 
-def run_company(c: dict, now: datetime | None = None) -> datetime | None:
-    """Một công ty. Trả data_until nếu có điểm mới vào DB, không thì None."""
+def run_company(c: dict, now: datetime | None = None) -> bool:
+    """Một công ty. Trả False nếu lấy chưa đủ: thiếu khoá, hoặc có đồng hồ, thông số bị lỗi."""
     key = ekmap_api_key(c["ekmap_api_key_env"])
     if not key:
         log.error("%s: thiếu khoá eKMap (biến môi trường %s)", c["code"], c["ekmap_api_key_env"])
-        return None
+        return False
     now = now or datetime.now(ekmap.VN)
-    fresh: list[datetime] = []
+    had, have = c["readings_until"], readings_until(c["company_id"])
+    if had and (have is None or have < had):
+        log.warning("%s: số đo trong DB chỉ còn tới %s (trước đây tới %s), lấy bù từ eKMap", c["code"], hm(have), hm(had))
+    todo = fetch_all(_METERS, {"cid": c["company_id"]})
     with httpx.Client() as client:
-        for m in fetch_all(_METERS, {"cid": c["company_id"]}):
-            try:
-                at = _ingest_meter(client, c, key, m, now)
-            except Exception:
-                log.exception("%s %s: lỗi khi lấy số", c["code"], m["meter_code"])
-                continue
-            if at is not None:
-                fresh.append(at)
-                log.info("%s %s: có số mới tới %s", c["code"], m["meter_code"], at.isoformat())
-    if not fresh:
-        return None
-    with transaction() as conn:
-        until = conn.execute(
-            """UPDATE app.companies SET readings_until = greatest(readings_until, %(at)s), updated_at = now()
-               WHERE company_id = %(cid)s RETURNING readings_until""",
-            {"at": max(fresh), "cid": c["company_id"]},
-        ).fetchone()["readings_until"]
-    return data_until_of(until.astimezone(ekmap.VN), now)
+        for again in (False, True):  # đồng hồ nào lỗi thì gọi lại một lần, sau khi lấy xong các đồng hồ khác
+            failed = []
+            for m in todo:
+                try:
+                    ok = _ingest_meter(client, c, key, m, now)
+                except Exception:
+                    log.exception("%s %s: lỗi khi lấy số", c["code"], m["meter_code"])
+                    ok = False
+                if not ok:
+                    failed.append(m)
+            if not failed:
+                break
+            log.warning("%s: chưa lấy đủ số của %s, %s", c["code"], ", ".join(m["meter_code"] for m in failed),
+                        "đã gọi lại vẫn lỗi, để vòng sau" if again else "gọi lại một lần")
+            todo = failed
+    _save_marks(c["company_id"])
+    return not failed
 
 
-def run_all() -> list[tuple[UUID, datetime]]:
+def run_all() -> set[UUID]:
     """Chạy một vòng cho mọi công ty đang hoạt động có cấu hình eKMap.
 
-    Trả [(company_id, data_until)] của các công ty vừa có điểm đo MỚI vào DB. Lỗi của một công ty,
-    một đồng hồ hay một thông số không làm dừng phần còn lại.
+    Trả các công ty lấy chưa đủ (eKMap lỗi): việc báo AI chờ vòng sau. Lỗi của một công ty, một đồng hồ
+    hay một thông số không làm dừng phần còn lại.
     """
-    out = []
+    incomplete = set()
     for c in fetch_all(_COMPANIES):
         try:
-            until = run_company(c)
+            ok = run_company(c)
         except Exception:
             log.exception("%s: lỗi khi lấy số", c["code"])
-            continue
-        if until is not None:
-            out.append((c["company_id"], until))
-    return out
+            ok = False
+        if not ok:
+            incomplete.add(c["company_id"])
+    return incomplete
