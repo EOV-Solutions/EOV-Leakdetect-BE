@@ -48,8 +48,9 @@ class Settings(BaseSettings):
 
     # Việc nền
     INGEST_INTERVAL_SECONDS: int = 300  # việc nền 1 chạy 5 phút một lần, 24/7
-    INGEST_BACKFILL_DAYS: int = 7  # (đồng hồ, thông số) chưa có điểm nào: lấy lùi bao nhiêu ngày
-    INGEST_CHUNK_HOURS: int = 72  # mỗi lời gọi /history lấy tối đa bao nhiêu giờ
+    INGEST_FIRST_DAYS: int = 365  # (đồng hồ, thông số) chưa có điểm nào: lần đầu lấy lùi bao nhiêu ngày
+    INGEST_BACKFILL_DAYS: int = 7  # đã hỏi lần đầu mà eKMap không có số: các vòng sau hỏi lùi bao nhiêu ngày
+    INGEST_CHUNK_HOURS: int = 720  # mỗi lời gọi /history lấy tối đa bao nhiêu giờ (eKMap cho tối đa 31 ngày)
     EKMAP_TIMEOUT_SECONDS: int = 30
     METER_NO_DATA_MINUTES: int = 60  # quá 1 giờ không có số = "Mất tín hiệu"
 

@@ -34,8 +34,8 @@ COMPANY = {
     "ekmap_project_id": "677f402b3feebf1b3b2ead56",
     "ekmap_api_key_env": "EKMAP_KEY_HANOI",  # khoá nằm ở biến môi trường này, không ở DB
     "ekmap_params": {
-        "flow_fwd": {"key": "Flow 1", "factor": 1},
-        "flow_rev": {"key": "Flow 2", "factor": 1},
+        "flow_fwd": {"key": "Flow 1", "alt": ["Foward Flow"], "factor": 1},  # 70401 dùng tên thứ hai, đúng chữ eKMap
+        "flow_rev": {"key": "Flow 2", "alt": ["Reverse Flow"], "factor": 1},
         "pressure": {"key": "Pressure 1", "factor": 1},
         "vol_fwd": None,
         "vol_rev": None,

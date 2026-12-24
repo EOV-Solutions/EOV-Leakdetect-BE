@@ -71,7 +71,7 @@ def test_list_and_get_company(sys_client, operator):
     c = rows[0]
     assert c["code"] == "hanoi" and c["ekmap_api_key_env"] == "EKMAP_KEY_HANOI"
     assert c["ekmap_key_present"] is True  # conftest đặt biến môi trường
-    assert c["ekmap_params"]["flow_fwd"] == {"key": "Flow 1", "factor": 1}
+    assert c["ekmap_params"]["flow_fwd"] == {"key": "Flow 1", "alt": ["Foward Flow"], "factor": 1}
     assert c["user_count"] == 1
     assert "ekmap_api_key" not in c
     assert sys_client.get(f"{S}/companies/{COMPANY_ID}").json()["name"] == "Nước sạch Hà Nội"
@@ -88,10 +88,11 @@ def test_rename_company_keeps_uuid_and_writes_history(db, sys_client):
 
 def test_update_company_ekmap_and_null_checks(sys_client):
     body = {"ekmap_project_id": None, "ekmap_time_is_local": False,
-            "ekmap_params": {"flow_fwd": {"key": "Q1", "factor": 3.6}, "pressure": None}}
+            "ekmap_params": {"flow_fwd": {"key": "Q1", "factor": 3.6}, "flow_rev": {"key": "Q2", "alt": ["Q-"], "factor": 1},
+                             "pressure": None}}
     c = sys_client.patch(f"{S}/companies/{COMPANY_ID}", json=body).json()
     assert c["ekmap_project_id"] is None and c["ekmap_time_is_local"] is False
-    assert c["ekmap_params"] == {"flow_fwd": {"key": "Q1", "factor": 3.6}, "pressure": None}
+    assert c["ekmap_params"] == body["ekmap_params"]
     assert sys_client.patch(f"{S}/companies/{COMPANY_ID}", json={"name": None}).status_code == 422
     assert sys_client.patch(f"{S}/companies/{COMPANY_ID}", json={"ekmap_params": {"lạ": None}}).status_code == 422
     assert sys_client.patch(f"{S}/companies/{COMPANY_ID}", json={"ekmap_api_key_env": "chu-thuong"}).status_code == 422

@@ -28,7 +28,8 @@ ENV_NAME = r"^[A-Z][A-Z0-9_]{1,63}$"
 
 
 class EkmapParam(BaseModel):
-    key: str = Field(min_length=1, max_length=100)  # tên thông số trên eKMap, ví dụ "Flow 1"
+    key: str = Field(min_length=1, max_length=100)  # tên kênh trên eKMap, ví dụ "Flow 1"
+    alt: list[str] = Field(default_factory=list, max_length=10)  # tên khác của kênh ở vài đồng hồ, ví dụ "Foward Flow"
     factor: float = Field(default=1, gt=0)
 
 
@@ -97,7 +98,8 @@ def _company(company_id: UUID) -> dict:
 
 
 def _params_json(v: dict | None) -> Jsonb:
-    return Jsonb({k: (p.model_dump() if hasattr(p, "model_dump") else p) for k, p in (v or {}).items()})
+    """Không có tên khác thì không ghi `alt`."""
+    return Jsonb({k: p and p.model_dump(exclude=None if p.alt else {"alt"}) for k, p in (v or {}).items()})
 
 
 # ---------------------------------------------------------------- công ty

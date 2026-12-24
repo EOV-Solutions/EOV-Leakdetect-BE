@@ -6,6 +6,7 @@ eKMap thay bằng hàm giả CHỈ trong test này (không gọi mạng); mã ch
 import logging
 from datetime import datetime, timedelta
 
+import httpx
 import pytest
 
 from app.db.seed_hanoi import COMPANY_ID
@@ -36,6 +37,7 @@ class FakeEkmap:
 def fake(monkeypatch):
     monkeypatch.setenv("EKMAP_KEY_HANOI", "khoa-thu")
     f = FakeEkmap()
+    ingest._empty.clear()
     monkeypatch.setattr(ekmap, "history", f)
     return f
 
@@ -80,17 +82,55 @@ def test_asks_each_parameter_from_its_own_last_point(db, fake):
             first.setdefault(key, start)
     assert first["Flow 1"] == t("2026-12-19 10:00")
     assert first["Pressure 1"] == t("2026-12-18 10:00")
-    # Chưa có điểm nào: lùi INGEST_BACKFILL_DAYS (7 ngày).
-    assert first["Flow 2"] == NOW - timedelta(days=7)
+    assert first["Flow 2"] == NOW - timedelta(days=365)  # chưa có điểm nào: hỏi từ đầu
 
 
-def test_old_last_point_starts_at_ekmap_limit_and_is_chunked(db, fake):
+def test_empty_channel_is_searched_from_the_start_only_once(db, fake):
+    """eKMap không có số nào: vòng đầu hỏi cả năm, các vòng sau chỉ hỏi 7 ngày gần nhất."""
+    ingest.run_company(_company(db), now=NOW)
+    fake.calls.clear()
+    ingest.run_company(_company(db), now=NOW)
+    assert min(s for dev, _, s, _ in fake.calls if dev == DEV_81087) == NOW - timedelta(days=7)
+
+
+def test_new_meter_gets_everything_ekmap_has(db, fake):
+    old = t("2026-03-01 08:00")
+    fake.data = {(DEV_81087, "Flow 1"): [(old, 1.0), (t("2026-12-19 08:00"), 2.0)]}
+    ingest.run_company(_company(db), now=NOW)
+    assert [(r["measured_at"], r["flow_fwd"]) for r in _rows(db, "81087")] == [(old, 1.0), (t("2026-12-19 08:00"), 2.0)]
+
+
+def test_channel_with_another_name(db, fake):
+    """70401 gửi lưu lượng ở "Foward Flow", "Reverse Flow" thay vì "Flow 1", "Flow 2"."""
+    at = t("2026-12-17 00:51")
+    fake.data = {(DEV_81087, "Foward Flow"): [(at, 5.76)], (DEV_81087, "Reverse Flow"): [(at, 0.0)]}
+    ingest.run_company(_company(db), now=NOW)
+    assert [(r["measured_at"], r["flow_fwd"], r["flow_rev"]) for r in _rows(db, "81087")] == [(at, 5.76, 0.0)]
+
+
+def test_history_asks_again_when_ekmap_cuts_the_answer(monkeypatch):
+    """eKMap cắt ở MAX_ROWS dòng mà không báo: phải hỏi lại từng nửa khoảng cho đủ."""
+    monkeypatch.setattr(ekmap, "MAX_ROWS", 10)
+    pts = [t("2026-12-01 00:00") + timedelta(minutes=15 * k) for k in range(96)]
+
+    def answer(request):
+        a, b = (ekmap.parse_time(request.url.params[k], True) for k in ("from_time", "to_time"))
+        rows = [{"time": ekmap.fmt_time(x, True), "value": 1.0} for x in pts if a <= x <= b]
+        return httpx.Response(200, json=rows[:10])
+
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        got = ekmap.history(client, base_url="http://ekmap", project_id="p", api_key="k", device_id="d", parameter_key="Flow 1",
+                            start=pts[0], end=pts[-1], time_is_local=True)
+    assert sorted({x for x, _ in got}) == pts
+
+
+def test_old_last_point_starts_at_gap_limit_and_is_chunked(db, fake):
     add_points(db, "81087", "flow_fwd", [(NOW - timedelta(days=90), 5.0)])
     ingest.run_company(_company(db), now=NOW)
     calls = [(s, e) for dev, key, s, e in fake.calls if dev == DEV_81087 and key == "Flow 1"]
-    assert calls[0][0] == NOW - timedelta(days=ingest.EKMAP_KEEP_DAYS)
+    assert calls[0][0] == NOW - timedelta(days=ingest.GAP_DAYS)
     assert calls[-1][1] == NOW
-    assert all(e - s <= timedelta(hours=72) for s, e in calls)
+    assert len(calls) > 1 and all(e - s <= timedelta(days=31) for s, e in calls)  # eKMap từ chối khoảng quá 31 ngày
     assert all(a[1] == b[0] for a, b in zip(calls, calls[1:], strict=False))
 
 

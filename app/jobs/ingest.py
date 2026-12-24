@@ -1,8 +1,11 @@
 """Việc nền 1: lấy số đo từ eKMap (5 phút một lần, 24/7).
 
 Mỗi (đồng hồ, thông số) lấy tiếp từ điểm cuối đã có trong DB tới hiện tại, nên đồng hồ ngừng gửi rồi gửi
-lại, hay số trong DB bị xoá từ một mốc tới hết, thì đoạn thiếu cũng được lấy về (nếu eKMap còn giữ: eKMap chỉ
-giữ khoảng 60 ngày). Xoá một đoạn ở giữa thì không tự lấy lại.
+lại, hay số trong DB bị xoá từ một mốc tới hết, thì đoạn thiếu cũng được lấy về (lùi tối đa GAP_DAYS). Xoá một
+đoạn ở giữa thì không tự lấy lại. Thông số chưa có điểm nào thì lấy từ đầu (lùi INGEST_FIRST_DAYS).
+
+Cùng một thông số, mỗi loại đồng hồ đặt tên kênh một khác: "Flow 1" hay "Foward Flow" (đúng chữ trên eKMap).
+companies.ekmap_params: `key` là tên thường gặp, `alt` là các tên khác; kênh này không có số thì hỏi tên kế.
 """
 
 import logging
@@ -18,7 +21,7 @@ from app.services.shared_sql import READING_COLUMNS, READING_UPSERT_SQL
 
 log = logging.getLogger("worker.ingest")
 
-EKMAP_KEEP_DAYS = 60  # eKMap /history chỉ giữ chừng này ngày: mốc cũ hơn thì lấy từ đây
+GAP_DAYS = 60  # đồng hồ đã có số mà ngừng quá chừng này ngày: chỉ hỏi chừng này ngày gần nhất
 FUTURE_SLACK = timedelta(minutes=10)  # điểm có giờ quá hiện tại chừng này thì bỏ (đồng hồ lệch giờ)
 
 _COMPANIES = """
@@ -37,6 +40,10 @@ WHERE company_id = %(cid)s AND is_active AND monitored AND ekmap_device_id IS NO
 GROUP BY meter_code
 ORDER BY meter_code
 """
+
+
+# (công ty, đồng hồ, thông số) đã hỏi từ đầu mà eKMap không có số: các vòng sau chỉ hỏi INGEST_BACKFILL_DAYS ngày.
+_empty: set[tuple[UUID, str, str]] = set()
 
 
 def _watermark_sql(col: str) -> str:
@@ -87,7 +94,7 @@ def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: dat
     """Lấy số một đồng hồ, mọi thông số. Trả False nếu có thông số eKMap trả lỗi (lấy chưa đủ)."""
     s = get_settings()
     params: dict = c["ekmap_params"] or {}
-    floor = now - timedelta(days=EKMAP_KEEP_DAYS)
+    floor = now - timedelta(days=GAP_DAYS)
     rows: dict[datetime, dict] = {}
     ok, last = True, None  # last: điểm cuối đang có của đồng hồ
     for col in READING_COLUMNS:
@@ -96,22 +103,28 @@ def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: dat
             continue
         wm = fetch_all(_watermark_sql(col), {"cid": c["company_id"], "code": meter["meter_code"]})[0]["at"]
         last = max(filter(None, (last, wm)), default=None)
-        start = max(wm or now - timedelta(days=s.INGEST_BACKFILL_DAYS), floor)
+        chan = (c["company_id"], meter["meter_code"], col)
+        first_days = s.INGEST_BACKFILL_DAYS if chan in _empty else s.INGEST_FIRST_DAYS
+        start = max(wm, floor) if wm else now - timedelta(days=first_days)
+        got = False
         factor = float(p.get("factor") or 1)
         while start < now:
             end = min(start + timedelta(hours=s.INGEST_CHUNK_HOURS), now)
             try:
-                pts = ekmap.history(
-                    client,
-                    base_url=c["ekmap_base_url"],
-                    project_id=c["ekmap_project_id"],
-                    api_key=key,
-                    device_id=meter["device_id"],
-                    parameter_key=p["key"],
-                    start=start,
-                    end=end,
-                    time_is_local=c["ekmap_time_is_local"],
-                )
+                for name in [p["key"], *(p.get("alt") or [])]:
+                    pts = ekmap.history(
+                        client,
+                        base_url=c["ekmap_base_url"],
+                        project_id=c["ekmap_project_id"],
+                        api_key=key,
+                        device_id=meter["device_id"],
+                        parameter_key=name,
+                        start=start,
+                        end=end,
+                        time_is_local=c["ekmap_time_is_local"],
+                    )
+                    if pts:
+                        break
             except ekmap.EkmapError as e:
                 log.warning("%s %s %s: %s", c["code"], meter["meter_code"], col, e)
                 ok = False
@@ -120,7 +133,11 @@ def _ingest_meter(client: httpx.Client, c: dict, key: str, meter: dict, now: dat
                 if at > now + FUTURE_SLACK or (wm is not None and at < wm):
                     continue
                 rows.setdefault(at, {})[col] = v * factor
+            got = got or bool(pts)
             start = end
+        else:
+            if wm is None and not got:
+                _empty.add(chan)
 
     n = 0
     if rows:

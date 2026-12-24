@@ -1,14 +1,16 @@
-"""Vùng: GET /dmas, GET /dmas/{dma_id}. Đặc tả: API.md mục 3."""
+"""Vùng: GET /dmas, GET /dmas/{dma_id}, GET /dmas/{dma_id}/balance. Đặc tả: API.md mục 3."""
 
+from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app.api.deps import Principal, current_principal
-from app.api.scope import visible_dma_ids
+from app.api.scope import open_range, visible_dma_ids
 from app.core.errors import AppError
 from app.db.pool import fetch_all
 from app.schemas.common import alert_no
+from app.services import balance
 from app.services.shared_sql import DMA_STATUS_SQL
 
 router = APIRouter(tags=["dmas"])
@@ -50,3 +52,13 @@ def get_dma(dma_id: UUID, p: Principal = Depends(current_principal)) -> dict:
     if not rows:
         raise AppError(404, "dma_not_found")
     return dma_out(rows[0])
+
+
+@router.get("/dmas/{dma_id}/balance")
+def get_dma_balance(
+    dma_id: UUID, start: datetime = Query(alias="from"), end: datetime = Query(alias="to"),
+    p: Principal = Depends(current_principal),
+) -> dict:
+    if not list_dma_rows(p, dma_id):
+        raise AppError(404, "dma_not_found")
+    return balance.dma_balance(p.company_id, dma_id, *open_range(start, end))

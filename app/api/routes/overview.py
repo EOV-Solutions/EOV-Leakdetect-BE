@@ -1,4 +1,4 @@
-"""Tổng quan và tình trạng phân tích: GET /overview[/compare|/dma-nights|/usual], GET /ai/status. Đặc tả: API.md mục 8."""
+"""Tổng quan và tình trạng phân tích: GET /overview[/compare|/dma-days|/dma-nights|/meter-pressure|/usual], GET /ai/status. Đặc tả: API.md mục 8."""
 
 from typing import Annotated, Literal
 from uuid import UUID
@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Query
 from app.api.deps import Principal, require_operator
 from app.core.config import TZ
 from app.db.pool import fetch_all, fetch_one
+from app.services.ai_daily import dma_days, meter_pressure_days
 from app.services.network import MAX_LINES, against_usual, compare_series, dma_nights
 from app.services.shared_sql import DMA_STATUS_SQL, LINK_CURRENT, OVERDUE_EXPR, last_reading_lateral, sending_expr
 
@@ -95,6 +96,16 @@ def get_compare(
 @router.get("/overview/dma-nights")
 def get_dma_nights(nights: int = Query(14, ge=8, le=60), p: Principal = Depends(require_operator)) -> dict:
     return dma_nights(p.company_id, nights)
+
+
+@router.get("/overview/dma-days")
+def get_dma_days(days: int = Query(14, ge=1, le=60), p: Principal = Depends(require_operator)) -> dict:
+    return dma_days(p.company_id, days)
+
+
+@router.get("/overview/meter-pressure")
+def get_meter_pressure(days: int = Query(14, ge=1, le=60), p: Principal = Depends(require_operator)) -> dict:
+    return meter_pressure_days(p.company_id, days)
 
 
 @router.get("/overview/usual")

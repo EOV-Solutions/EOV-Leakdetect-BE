@@ -312,9 +312,22 @@ def test_dma_nights(db, op_client):
     _until(db, "2026-12-10 04:49")
     night, d = _nights(op_client, DMA_34, 9)
     assert night == "2026-12-10" and d["nights"] == [float(i) for i in range(2, 10)] + [30.0]
-    assert d["usual"] == 6.0  # mức giữa đêm 03–09/12
+    assert d["lower"] is None and d["upper"] is None  # AI chưa có khoảng bình thường của đêm này
     assert _nights(op_client, DMA_442)[1] | {"name": ""} == {
-        "dma_id": str(DMA_442), "name": "", "nights": [None] * 8, "usual": None}
+        "dma_id": str(DMA_442), "name": "", "nights": [None] * 8, "lower": None, "upper": None}
+
+
+def test_dma_nights_normal_band_from_ai(db, op_client):
+    """Đúng đêm gần nhất; DMA một đồng hồ lấy theo meter_code, nhiều đồng hồ lấy theo dma_id; dưới 0 thì cắt ở 0."""
+    _until(db, "2026-12-10 05:49")
+    run = ai_run(db)["run_id"]
+    for code, dma, day, low, up in (("81087", None, "09", 1, 2), ("81087", None, "10", -0.5, 7.02),
+                                    ("70101", None, "10", 13, 21), (None, DMA_44_GOP, "10", 0.46, 0.82)):
+        db.execute("""INSERT INTO ai.series (company_id, meter_code, dma_id, quantity, grain, ts, lower, upper, is_anomaly, run_id)
+                      VALUES (%s, %s, %s, 'flow', 'night', %s, %s, %s, false, %s)""",
+                   (COMPANY_ID, code, dma, t(f"2026-12-{day} 00:00"), low, up, run))
+    band = {k: (x["lower"], x["upper"]) for k in (DMA_34, DMA_44_GOP, DMA_442) for x in [_nights(op_client, k)[1]]}
+    assert band == {DMA_34: (0.0, 7.02), DMA_44_GOP: (0.46, 0.82), DMA_442: (None, None)}
 
 
 def test_dma_nights_not_enough_readings(db, op_client):
@@ -322,7 +335,72 @@ def test_dma_nights_not_enough_readings(db, op_client):
     _fill(db, "81087", "2026-12-09", 5.0, range(4, 18))  # 14 khung: thiếu
     _until(db, "2026-12-10 03:00")  # đêm chưa hết: đêm gần nhất vẫn là đêm 09
     night, d = _nights(op_client, DMA_34)
-    assert night == "2026-12-09" and d["nights"] == [None] * 6 + [5.0, None] and d["usual"] is None
+    assert night == "2026-12-09" and d["nights"] == [None] * 6 + [5.0, None]
+
+
+def _ai(db, run, key, day: str, values: dict[int, tuple], quantity: str = "flow"):
+    """values: khung trong ngày → (số đo, dưới, trên, bất thường)."""
+    code, dma = (key, None) if isinstance(key, str) else (None, key)
+    for i, (v, lo, up, bad) in values.items():
+        db.execute(
+            """INSERT INTO ai.series (company_id, meter_code, dma_id, quantity, grain, ts, value, normal, lower, upper, is_anomaly, run_id)
+               VALUES (%s, %s, %s, %s, '15m', %s, %s, %s, %s, %s, %s, %s)""",
+            (COMPANY_ID, code, dma, quantity, t(f"{day} 00:00") + timedelta(minutes=15 * i), v,
+             None if lo is None else (lo + up) / 2, lo, up, bad, run))
+
+
+def _dma_days(op_client, days=3) -> tuple[str, dict]:
+    r = op_client.get(f"{API}/overview/dma-days", params={"days": days}).json()
+    return r["day"], {x["dma_id"]: (x["abnormal"], x["missing"]) for x in r["dmas"]}
+
+
+def test_dma_days_counts_ai_points_and_missing_time(db, op_client):
+    """Ngày gần nhất là ngày AI đã phân tích hết. DMA một đồng hồ đọc theo meter_code, nhiều đồng hồ theo dma_id."""
+    run = ai_run(db, data_until=t("2026-12-11 00:30"))["run_id"]
+    for code in ("81087", "70101"):
+        _fill(db, code, "2026-12-09", 5.0)  # số đo đầu tiên: 09/12
+    ok, bad, new = (5.0, 4.0, 6.0, False), (9.0, 4.0, 6.0, True), (5.0, None, None, False)
+    _ai(db, run, "81087", "2026-12-09", {i: new for i in range(96)})  # chưa đủ lịch sử: AI chưa đánh giá
+    _ai(db, run, "81087", "2026-12-10", {i: bad if i in (3, 50) else ok for i in range(80)})  # thiếu 16 khung cuối
+    _ai(db, run, "81087", "2026-12-11", {0: bad, 1: bad})  # ngày chưa hết: chưa tính
+    _ai(db, run, "70101", "2026-12-10", {i: bad for i in range(96)})  # một đồng hồ của DMA: không phải số của DMA
+    _ai(db, run, DMA_44_GOP, "2026-12-10", {i: ok for i in range(96)})
+    day, got = _dma_days(op_client)
+    assert day == "2026-12-10"
+    assert got[str(DMA_34)] == ([None, None, 30], [None, 0, 240])
+    assert got[str(DMA_44_GOP)] == ([None, None, 0], [None, 1440, 0])
+    assert got[str(DMA_442)] == ([None] * 3, [None] * 3)  # chưa từng có số đo
+
+
+def test_dma_days_follows_meter_links(db, op_client):
+    """Đồng hồ gắn vào DMA giữa ngày: trước đó không tính là thiếu dữ liệu."""
+    run = ai_run(db, data_until=t("2026-12-10 23:45"))["run_id"]
+    _fill(db, "70201", "2026-12-09", 5.0)
+    db.execute("UPDATE app.meters SET valid_from = %s WHERE dma_id = %s", (t("2026-12-10 09:00"), DMA_442))
+    _ai(db, run, "70201", "2026-12-10", {i: (9.0, 4.0, 6.0, True) for i in range(30, 40)})
+    assert _dma_days(op_client, 2)[1][str(DMA_442)] == ([None, 60], [None, 840])
+
+
+def test_meter_pressure_days(db, op_client):
+    run = ai_run(db, data_until=t("2026-12-10 23:45"))["run_id"]
+    _ai(db, run, "70101", "2026-12-09", {0: (18.0, None, None, False), 1: (17.0, None, None, False)}, "pressure")
+    # Thấp nhất lúc 17:30 vẫn trong khoảng; 10:00 và 10:15 mới thấp hơn khoảng; 12:00 cao hơn khoảng thì không tính.
+    _ai(db, run, "70101", "2026-12-10", {40: (19.0, 19.5, 22.0, True), 41: (19.1, 19.5, 22.0, True),
+                                         48: (25.0, 19.5, 22.0, True), 70: (18.0, 17.0, 20.0, False)}, "pressure")
+    _ai(db, run, "70101", "2026-12-10", {5: (1.0, 2.0, 3.0, True)})  # lưu lượng: không lẫn vào
+    r = op_client.get(f"{API}/overview/meter-pressure", params={"days": 3}).json()
+    m = {x["meter_code"]: x for x in r["meters"]}
+    assert r["day"] == "2026-12-10" and set(m) == {"70101", "70201", "81087"}
+    assert m["70101"]["lowest"] == [None, 17.0, 18.0] and m["70101"]["below"] == [None, None, 30]
+    assert (m["70101"]["lowest_at"], m["70101"]["lower"], m["70101"]["upper"]) == ("2026-12-10T17:30:00+07:00", 17.0, 20.0)
+    assert m["81087"] | {"name": ""} == {"meter_code": "81087", "name": "", "lowest": [None] * 3, "below": [None] * 3,
+                                         "lowest_at": None, "lower": None, "upper": None}
+
+
+def test_daily_tables_before_first_ai_run(op_client, field_client):
+    assert op_client.get(f"{API}/overview/dma-days").json() == {"day": None, "dmas": []}
+    assert op_client.get(f"{API}/overview/meter-pressure").json() == {"day": None, "meters": []}
+    assert field_client.get(f"{API}/overview/dma-days").status_code == 403
 
 
 def test_compare_without_readings(op_client):

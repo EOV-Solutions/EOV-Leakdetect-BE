@@ -36,7 +36,8 @@ WITH codes AS (
 )
 SELECT c.meter_code, h.name, h.monitored,
        lr.at AS last_reading_at, {sending_expr("lr.at")} AS sending,
-       lq.v AS last_q, lq.at AS last_q_at, lqr.v AS last_q_rev, lp.v AS last_p, fr.at AS first_reading_at, lk.links,
+       lq.v AS last_q, lq.at AS last_q_at, lqr.v AS last_q_rev, lqr.at AS last_q_rev_at,
+       lp.v AS last_p, lp.at AS last_p_at, fr.at AS first_reading_at, lk.links,
        EXISTS (SELECT 1 FROM ai.series s
                WHERE s.company_id = c.company_id AND s.meter_code = c.meter_code AND s.quantity = 'flow'
                  AND s.is_anomaly AND s.ts >= now() - interval '48 hours') AS has_recent_anomaly
@@ -53,12 +54,12 @@ LEFT JOIN LATERAL (
     ORDER BY b.measured_at DESC LIMIT 1
 ) lq ON true
 LEFT JOIN LATERAL (
-    SELECT b.pressure AS v FROM app.bulk_meter_scada b
+    SELECT b.pressure AS v, b.measured_at AS at FROM app.bulk_meter_scada b
     WHERE b.company_id = c.company_id AND b.meter_code = c.meter_code AND b.pressure IS NOT NULL
     ORDER BY b.measured_at DESC LIMIT 1
 ) lp ON true
 LEFT JOIN LATERAL (
-    SELECT b.flow_rev AS v FROM app.bulk_meter_scada b
+    SELECT b.flow_rev AS v, b.measured_at AS at FROM app.bulk_meter_scada b
     WHERE b.company_id = c.company_id AND b.meter_code = c.meter_code AND b.flow_rev IS NOT NULL
     ORDER BY b.measured_at DESC LIMIT 1
 ) lqr ON true
@@ -142,6 +143,10 @@ def get_reading_stats(
             SELECT avg(b.flow_fwd) AS q_avg, min(b.flow_fwd) AS q_min, max(b.flow_fwd) AS q_max,
                    max(b.flow_rev) AS q_rev_max,
                    avg(b.pressure) AS p_avg, min(b.pressure) AS p_min, max(b.pressure) AS p_max,
+                   (array_agg(b.measured_at ORDER BY b.pressure, b.measured_at)
+                       FILTER (WHERE b.pressure IS NOT NULL))[1] AS p_min_at,
+                   (array_agg(b.measured_at ORDER BY b.pressure DESC, b.measured_at)
+                       FILTER (WHERE b.pressure IS NOT NULL))[1] AS p_max_at,
                    (SELECT sum(q) * 0.25 FROM f) AS volume_m3, count(*) AS n
             FROM app.bulk_meter_scada b WHERE {_WHERE}""",
         {"cid": p.company_id, "code": meter_code, "f": start, "t": end},

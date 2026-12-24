@@ -155,8 +155,17 @@ def _night(flow: Values) -> float | None:
     return round(median(have), 4) if len(have) >= ENOUGH * len(NIGHT) else None
 
 
+def _night_band(company_id: UUID, night: datetime) -> dict:
+    """Khoảng bình thường AI tính cho một đêm: {meter_code hoặc dma_id: (dưới, trên)}."""
+    rows = fetch_all(
+        """SELECT meter_code, dma_id, lower, upper FROM ai.series
+           WHERE company_id = %s AND quantity = 'flow' AND grain = 'night' AND ts = %s""", (company_id, night)
+    )
+    return {r["meter_code"] or r["dma_id"]: (r["lower"], r["upper"]) for r in rows}
+
+
 def dma_nights(company_id: UUID, nights: int) -> dict:
-    """Lưu lượng ban đêm của mọi DMA, `nights` đêm tới đêm đã qua hết gần nhất."""
+    """Lưu lượng ban đêm của mọi DMA, `nights` đêm tới đêm đã qua hết gần nhất; khoảng bình thường (AI) của đêm đó."""
     at = _until(company_id)
     if at is None:
         return {"night": None, "dmas": []}
@@ -164,12 +173,17 @@ def dma_nights(company_id: UUID, nights: int) -> dict:
     last = end.date() if end >= _midnight(end.date()) + NIGHT.stop * FRAME else end.date() - DAY
     dmas = _dmas(company_id)
     fr = Frames(company_id, _codes(dmas), _midnight(last - (nights - 1) * DAY), _midnight(last + DAY), night_only=True)
+    band, at = _night_band(company_id, _midnight(last)), _midnight(last) + NIGHT.start * FRAME
     out = []
     for d in dmas:
         flow = fr.net_flow(d["links"])
         values = [_night(flow[i + NIGHT.start:i + NIGHT.stop]) for i in range(0, fr.n, PER_DAY)]
+        # AI lưu kết quả của DMA một đồng hồ theo meter_code, từ hai đồng hồ theo dma_id.
+        on = [x["meter_code"] for x in d["links"] if x["valid_from"] <= at and (x["valid_to"] is None or x["valid_to"] > at)]
+        low, up = band.get(on[0] if len(on) == 1 else d["dma_id"], (None, None))
         out.append({"dma_id": d["dma_id"], "name": d["name"], "nights": values,
-                    "usual": _usual(values[-1 - BEFORE_DAYS:-1])})
+                    "lower": None if low is None else max(0.0, round(low, 4)),  # như /series: lưu lượng không âm
+                    "upper": None if up is None else round(up, 4)})
     return {"night": last, "dmas": out}
 
 

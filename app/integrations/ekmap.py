@@ -7,7 +7,7 @@ Công ty có ekmap_time_is_local = false thì "Z" là giờ UTC thật.
 Không ghi khoá API vào log hay câu báo lỗi: lỗi trả về chỉ có mã HTTP.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -15,6 +15,7 @@ import httpx
 from app.core.config import TZ, get_settings
 
 VN = ZoneInfo(TZ)
+MAX_ROWS = 10_000  # /history trả tối đa chừng này dòng mỗi lần hỏi, phần sau bị cắt mà không báo
 
 
 class EkmapError(Exception):
@@ -68,6 +69,11 @@ def history(
         raise EkmapError("eKMap trả dữ liệu không đọc được") from None
     if not isinstance(rows, list):
         raise EkmapError("eKMap trả dữ liệu không phải danh sách")
+    if len(rows) >= MAX_ROWS and end - start > timedelta(hours=1):  # bị cắt: hỏi lại từng nửa khoảng
+        mid = start + (end - start) / 2
+        ask = {"base_url": base_url, "project_id": project_id, "api_key": api_key, "device_id": device_id,
+               "parameter_key": parameter_key, "time_is_local": time_is_local}
+        return history(client, **ask, start=start, end=mid) + history(client, **ask, start=mid, end=end)
     out: list[tuple[datetime, float]] = []
     for x in rows:
         if not isinstance(x, dict) or x.get("time") is None or x.get("value") is None:

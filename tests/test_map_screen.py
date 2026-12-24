@@ -99,7 +99,8 @@ def test_meters_list_shape_links_and_last_values(db, op_client):
     assert datetime.fromisoformat(m["last_reading_at"]) == now - timedelta(minutes=5)
     assert datetime.fromisoformat(m["first_reading_at"]) == now - timedelta(minutes=20)
     assert datetime.fromisoformat(m["last_q_at"]) == now - timedelta(minutes=5)
-    assert m["last_q_rev"] is None
+    assert m["last_q_rev"] is None and m["last_q_rev_at"] is None
+    assert datetime.fromisoformat(m["last_p_at"]) == now - timedelta(minutes=20)  # áp lực cũ hơn lưu lượng: giờ riêng
     assert m["has_recent_anomaly"] is False
     links = {(lk["dma_name"], lk["sign"]) for lk in m["links"]}
     assert links == {("DMA 44.2", 1), ("DMA 44.1 + 44.3 + 44.4", -1)}
@@ -181,6 +182,7 @@ def test_readings_stats(db, op_client):
     r = _get(op_client, "/meters/70101/readings/stats", **q).json()
     assert (r["q_avg"], r["q_min"], r["q_max"]) == (20.0, 10.0, 30.0)
     assert (r["p_avg"], r["p_min"], r["p_max"]) == (20.0, 19.0, 21.0)
+    assert (r["p_min_at"][11:16], r["p_max_at"][11:16]) == ("22:01", "22:16")
     assert r["volume_m3"] == 10.0 and r["n"] == 2 and r["q_rev_max"] is None
 
 
